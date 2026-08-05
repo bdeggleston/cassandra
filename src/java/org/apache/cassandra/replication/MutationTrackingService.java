@@ -523,21 +523,23 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
     {
         private final Shard shard;
         private final Mutation mutation;
+        private final boolean isReplay;
 
-        private TrackedWrite(Shard shard, Mutation mutation)
+        private TrackedWrite(Shard shard, Mutation mutation, boolean isReplay)
         {
             this.shard = shard;
             this.mutation = mutation;
+            this.isReplay = isReplay;
         }
 
         public boolean start()
         {
-            return startWriting(shard, mutation);
+            return startWriting(shard, mutation, isReplay);
         }
 
         public void finish()
         {
-            finishWriting(shard, mutation);
+            finishWriting(shard, mutation, isReplay);
         }
     }
 
@@ -559,9 +561,14 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
 
         Shard shard = getShardNullable(logId);
         if (null == shard)
-            shard = lookUpShardForUnknownLog(mutation);
+            shard = lookUpShardForUnknownLog(mutation, false);
         if (null != shard)
-            return new TrackedWrite(shard, mutation);
+        {
+            if (shard.isSealed())
+                throw new CoordinatorBehindException(format("Cannot write to sealed shard %s for log %s in keyspace %s",
+                                                            shard, logId, mutation.getKeyspaceName()));
+            return new TrackedWrite(shard, mutation, false);
+        }
 
         String msg = mutation.hasShardEpoch()
                    ? format("Could not find shard for coordinator log %s in keyspace %s at token %s and shard epoch %d",
@@ -600,9 +607,9 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
 
         Shard shard = getShardNullable(logId);
         if (null == shard)
-            shard = lookUpShardForUnknownLog(mutation);
+            shard = lookUpShardForUnknownLog(mutation, true);
         if (null != shard)
-            return new TrackedWrite(shard, mutation);
+            return new TrackedWrite(shard, mutation, true);
 
         noSpamLogger.warn("Replaying journal record for {} with unknown log {}; applying without registration",
                           mutation.getKeyspaceName(), logId);
@@ -610,7 +617,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
     }
 
     @Nullable
-    private Shard lookUpShardForUnknownLog(Mutation mutation)
+    private Shard lookUpShardForUnknownLog(Mutation mutation, boolean isReplay)
     {
         if (!mutation.hasShardEpoch())
             return null;
@@ -623,7 +630,16 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
                         ? shards.getCovering(mutation.key().getToken(), mutation.shardEpoch())
                         : null;
             if (null != shard)
-                shard.getOrCreate(mutation.id().asLogId());
+            {
+                if (!isReplay && shard.isSealed())
+                    throw new CoordinatorBehindException(format("Cannot write to sealed shard %s for log %s in keyspace %s",
+                                                                shard, mutation.id().asLogId(), mutation.getKeyspaceName()));
+
+                if (isReplay)
+                    shard.getOrCreateForReplay(mutation.id().asLogId());
+                else
+                    shard.getOrCreate(mutation.id().asLogId());
+            }
             return shard;
         }
         finally
@@ -638,14 +654,14 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         return prepareWrite(mutation).start();
     }
 
-    private boolean startWriting(Shard shard, Mutation mutation)
+    private boolean startWriting(Shard shard, Mutation mutation, boolean isReplay)
     {
         boolean started;
 
         shardLock.readLock().lock();
         try
         {
-            started = shard.startWriting(mutation);
+            started = shard.startWriting(mutation, isReplay);
         }
         finally
         {
@@ -667,15 +683,15 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
     public void finishWriting(Mutation mutation)
     {
         Preconditions.checkArgument(!mutation.id().isNone());
-        finishWriting(getShard(mutation.id().asLogId()), mutation);
+        finishWriting(getShard(mutation.id().asLogId()), mutation, false);
     }
 
-    private void finishWriting(Shard shard, Mutation mutation)
+    private void finishWriting(Shard shard, Mutation mutation, boolean isReplay)
     {
         shardLock.readLock().lock();
         try
         {
-            shard.finishWriting(mutation);
+            shard.finishWriting(mutation, isReplay);
         }
         finally
         {
@@ -1010,7 +1026,55 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
 
     public void requestMissingMutations(Offsets offsets, InetAddressAndPort forHost, ActiveLogReconciler.Priority priority)
     {
+        if (!servesMutations(offsets.logId(), forHost))
+            return;
         activeReconciler.schedule(offsets, forHost, priority);
+    }
+
+    /**
+     * Declines to serve mutations for unknown logs, unknown requesters (which may come from a newer epoch
+     * where this node is excluded), and sealed shards unless cluster metadata marks the requester excluded
+     * for the shard's range.
+     */
+    @VisibleForTesting
+    boolean servesMutations(CoordinatorLogId logId, InetAddressAndPort forHost)
+    {
+        Shard shard = getShardNullable(logId);
+        if (shard == null)
+        {
+            logger.trace("Refusing to serve mutations of unknown log {} to {}", logId, forHost);
+            return false;
+        }
+
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId requester = metadata.directory.peerId(forHost);
+        if (requester == null)
+        {
+            logger.debug("Refusing to serve mutations of {}/{}@{} to {}, which is not a known peer",
+                         shard.keyspace, shard.range, shard.sinceEpoch, forHost);
+            return false;
+        }
+
+        return shard.servesMutationsTo(requester);
+    }
+
+    public boolean acceptsPushedMutation(Mutation mutation)
+    {
+        return acceptsMutationId(mutation.id());
+    }
+
+    @VisibleForTesting
+    boolean acceptsMutationId(ShortMutationId id)
+    {
+        if (id.isNone())
+            return true;
+
+        Shard shard = getShardNullable(id.asLogId());
+        if (shard == null || !shard.isSealed())
+            return true;
+
+        logger.trace("Refusing mutation {} for sealed shard {}/{}@{}", id, shard.keyspace, shard.range, shard.sinceEpoch);
+        return false;
     }
 
     @Nullable
@@ -1072,7 +1136,6 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         }
     }
 
-    @Nonnull
     private Shard getShard(String keyspace, long sinceEpoch, Range<Token> range)
     {
         KeyspaceShards shards = keyspaceShards.get(keyspace);
@@ -2080,13 +2143,19 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
          */
         public static KeyspaceShards createTestKeyspaceShards(String keyspace, Set<Range<Token>> shardRanges)
         {
+            return createTestKeyspaceShards(null, keyspace, shardRanges);
+        }
+
+        public static KeyspaceShards createTestKeyspaceShards(MutationTrackingService service, String keyspace, Set<Range<Token>> shardRanges)
+        {
             List<Shard> shards = new ArrayList<>();
             int localNodeId = 1;
             AtomicInteger hostLogId = new AtomicInteger(0);
             LongSupplier logId = () -> CoordinatorLogId.asLong(localNodeId, hostLogId.getAndIncrement());
             Participants participants = new Participants(List.of(localNodeId));
+            BiConsumer<Shard, CoordinatorLog> onNewLog = service == null ? (s, l) -> {} : service::onNewLog;
             for (Range<Token> range : shardRanges)
-                shards.add(new Shard(localNodeId, keyspace, Epoch.FIRST.getEpoch(), range, participants, logId, (s, l) -> {}));
+                shards.add(new Shard(localNodeId, keyspace, Epoch.FIRST.getEpoch(), range, participants, logId, onNewLog));
             shards.sort(Shard.COMPARATOR);
             return new KeyspaceShards(keyspace, ShardIntervalBTree.fromSorted(shards));
         }

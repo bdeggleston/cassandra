@@ -60,6 +60,7 @@ public class Shard
     private static final Logger logger = LoggerFactory.getLogger(Shard.class);
 
     final int localNodeId;
+    private final NodeId localNode;
     public final String keyspace;
     public final long sinceEpoch;
     public final Range<Token> range;
@@ -86,6 +87,7 @@ public class Shard
         Preconditions.checkArgument(participants.contains(localNodeId));
 
         this.localNodeId = localNodeId;
+        this.localNode = new NodeId(localNodeId);
         this.keyspace = keyspace;
         this.sinceEpoch = sinceEpoch;
         this.range = range;
@@ -129,6 +131,7 @@ public class Shard
           BiConsumer<Shard, CoordinatorLog> onNewLog)
     {
         this.localNodeId = localNodeId;
+        this.localNode = new NodeId(localNodeId);
         this.keyspace = keyspace;
         this.sinceEpoch = sinceEpoch;
         this.range = range;
@@ -228,6 +231,13 @@ public class Shard
 
     void updateReplicatedOffsets(List<? extends Offsets> offsets, boolean durable, InetAddressAndPort onHost)
     {
+        // Ignore peer offset claims on sealed shards to avoid resurrecting sub-quorum mutations.
+        if (state == ShardState.SEALED)
+        {
+            logger.trace("{} ignoring replicated offsets from {}: shard is sealed", this, onHost);
+            return;
+        }
+
         int onHostId = ClusterMetadata.current().directory.peerId(onHost).id();
         for (Offsets logOffsets : offsets)
             getOrCreate(logOffsets.logId()).updateReplicatedOffsets(logOffsets, durable, onHostId);
@@ -235,12 +245,31 @@ public class Shard
 
     boolean startWriting(Mutation mutation)
     {
-        return getOrCreate(mutation).startWriting(mutation);
+        return startWriting(mutation, false);
+    }
+
+    boolean startWriting(Mutation mutation, boolean isReplay)
+    {
+        // Replay applies committed mutations even on sealed shards.
+        if (!isReplay && state == ShardState.SEALED)
+        {
+            logger.trace("{} refusing to start writing {}: shard is sealed", this, mutation.id());
+            return false;
+        }
+
+        CoordinatorLog log = isReplay ? getOrCreateForReplay(mutation.id().logId()) : getOrCreate(mutation);
+        return log.startWriting(mutation);
     }
 
     void finishWriting(Mutation mutation)
     {
-        getOrCreate(mutation).finishWriting(mutation);
+        finishWriting(mutation, false);
+    }
+
+    void finishWriting(Mutation mutation, boolean isReplay)
+    {
+        CoordinatorLog log = isReplay ? getOrCreateForReplay(mutation.id().logId()) : getOrCreate(mutation);
+        log.finishWriting(mutation);
         pendingLocalWrites.remove(mutation.id());
     }
 
@@ -335,10 +364,13 @@ public class Shard
 
     /**
      * @return the list of the collected locally missing offsets for the logs owned by this coordinator on
-     * this shard
+     * this shard. Always empty for a sealed shard so excluded mutations are not fetched.
      */
     List<Offsets.Immutable> collectLocallyMissingOffsets()
     {
+        if (isSealed())
+            return Collections.emptyList();
+
         List<Offsets.Immutable> result = new ArrayList<>(logs.size());
         for (CoordinatorLog log : logs.values())
         {
@@ -371,6 +403,11 @@ public class Shard
         return getOrCreate(logId.asLong());
     }
 
+    CoordinatorLog getOrCreateForReplay(CoordinatorLogId logId)
+    {
+        return getOrCreateForReplay(logId.asLong());
+    }
+
     public long getUnreconciledCount()
     {
         long count = 0;
@@ -393,10 +430,24 @@ public class Shard
         return log != null ? log : createNewLog(logId);
     }
 
+    private CoordinatorLog getOrCreateForReplay(long logId)
+    {
+        CoordinatorLog log = logs.get(logId);
+        return log != null ? log : createNewLogForReplay(logId);
+    }
+
     /**
      * Creates a new coordinator log for this host. Primarily on Shard init (node startup or topology change) and on keyspace creation.
      */
     private CoordinatorLog createNewLog(long logId)
+    {
+        if (state == ShardState.SEALED)
+            throw new IllegalStateException(format("%s cannot create log %s: shard is sealed", this, new CoordinatorLogId(logId)));
+
+        return createNewLogForReplay(logId);
+    }
+
+    private CoordinatorLog createNewLogForReplay(long logId)
     {
         CoordinatorLog next = CoordinatorLog.create(keyspace, sinceEpoch, range, localNodeId, new CoordinatorLogId(logId), participants);
         CoordinatorLog prev = logs.putIfAbsent(logId, next);
@@ -477,6 +528,26 @@ public class Shard
                 return false;
         }
         return true;
+    }
+
+    boolean servesMutationsTo(NodeId requester)
+    {
+        RangeExclusions exclusions = ClusterMetadata.current().rangeExclusions;
+
+        if (exclusions.isExcluded(new NodeId(localNodeId), keyspace, range))
+        {
+            logger.trace("{} refusing to serve mutations to {}: this node is excluded for the range", this, requester);
+            return false;
+        }
+
+        if (state != ShardState.SEALED)
+            return true;
+
+        if (exclusions.isExcluded(requester, keyspace, range))
+            return true;
+
+        logger.trace("{} refusing to serve mutations to {}, which is not recovering it", this, requester);
+        return false;
     }
 
     public boolean isSealed()

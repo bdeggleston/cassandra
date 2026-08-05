@@ -178,6 +178,11 @@ public interface PushMutationRequest
             // TODO (expected): here and elsewhere, use Journal's size validation, not CommitLog's
             message.payload.mutation.validateSize(MessagingService.current_version, ENTRY_OVERHEAD_SIZE);
 
+            if (!MutationTrackingService.instance().acceptsPushedMutation(message.payload.mutation))
+            {
+                Tracing.trace("Discarding pushed mutation from {} for a sealed shard", message.from());
+                return;
+            }
             try
             {
                 applyMutation(message);
