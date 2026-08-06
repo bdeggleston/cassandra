@@ -500,7 +500,7 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
     @VisibleForTesting
     static Replica selectDataNode(Participants participants, InetAddressAndPort local)
     {
-        Replica localReplica = participants.lookup(local);
+        Replica localReplica = participants.electorateLive.lookup(local);
         if (localReplica != null && localReplica.isFull() && !participants.electorate.isPending(local))
             return localReplica;
 

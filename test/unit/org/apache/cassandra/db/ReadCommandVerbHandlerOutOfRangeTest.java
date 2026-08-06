@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db;
 
+import java.util.Collections;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -37,6 +38,7 @@ import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.InvalidRoutingException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.metrics.StorageMetrics;
@@ -44,18 +46,27 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.replication.MutationJournal;
+import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.ReplicationType;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.transformations.AlterRangeExclusions;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.MessageDelivery;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.broadcastAddress;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.bytesToken;
+import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.coveringRange;
+import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.exclude;
+import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.fullRing;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.node1;
+import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.notCoveringRange;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.randomInt;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.registerOutgoingMessageSink;
 import static org.apache.cassandra.net.Verb.READ_REQ;
@@ -71,7 +82,9 @@ public class ReadCommandVerbHandlerOutOfRangeTest
 
     private static final String TEST_NAME = "read_command_vh_test_";
     private static final String KEYSPACE_NONREPLICATED = TEST_NAME + "cql_keyspace";
+    private static final String KEYSPACE_TRACKED = TEST_NAME + "tracked_keyspace";
     private static final String TABLE = "table1";
+    private static TableMetadata metadata_tracked;
 
     @BeforeClass
     public static void init() throws Throwable
@@ -79,8 +92,12 @@ public class ReadCommandVerbHandlerOutOfRangeTest
         ServerTestUtils.prepareServerNoRegister();
         MutationJournal.start();
         SchemaLoader.schemaDefinition(TEST_NAME);
+        SchemaLoader.createKeyspace(KEYSPACE_TRACKED,
+                                    KeyspaceParams.simple(1, ReplicationType.tracked),
+                                    SchemaLoader.standardCFMD(KEYSPACE_TRACKED, TABLE));
         ServerTestUtils.markCMS();
         metadata_nonreplicated = Schema.instance.getTableMetadata(KEYSPACE_NONREPLICATED, TABLE);
+        metadata_tracked = Schema.instance.getTableMetadata(KEYSPACE_TRACKED, TABLE);
         StorageService.instance.unsafeSetInitialized();
     }
 
@@ -197,6 +214,79 @@ public class ReadCommandVerbHandlerOutOfRangeTest
         assertEquals(node1, response.to);
         assertEquals(startingTotalMetricCount + (isOutOfRange ? 1 : 0), StorageMetrics.totalOpsForInvalidToken.getCount());
         assertEquals(startingKeyspaceMetricCount + (isOutOfRange ? 1 : 0), keyspaceMetricValue(cfs));
+    }
+
+    @Test(expected = CoordinatorBehindException.class)
+    public void rejectPartitionReadForExcludedRange()
+    {
+        excludeSelf(coveringRange(metadata_tracked, 50));
+        handler.doVerb(Message.builder(READ_REQ, trackedPartitionRead(50)).from(node1).withId(randomInt()).build());
+    }
+
+    @Test
+    public void acceptPartitionReadForRangeNotExcluded() throws Exception
+    {
+        excludeSelf(notCoveringRange(metadata_tracked, 50));
+        ListenableFuture<MessageDelivery> messageSink = registerOutgoingMessageSink();
+        int messageId = randomInt();
+        handler.doVerb(Message.builder(READ_REQ, trackedPartitionRead(50)).from(node1).withId(messageId).build());
+        getAndVerifyResponse(messageSink, messageId, false);
+    }
+
+    @Test(expected = InvalidRoutingException.class)
+    public void ownershipIsCheckedBeforeExclusion()
+    {
+        excludeSelf(fullRing(metadata_tracked));
+        handler.doVerb(Message.builder(READ_REQ, trackedPartitionRead(200)).from(node1).withId(randomInt()).build());
+    }
+
+    @Test(expected = CoordinatorBehindException.class)
+    public void rejectRangeReadOverlappingAnExcludedRange()
+    {
+        excludeSelf(coveringRange(metadata_tracked, 60));
+        handler.doVerb(Message.builder(READ_REQ, trackedRangeRead(50, 60)).from(node1).withId(randomInt()).build());
+    }
+
+    @Test
+    public void acceptRangeReadNotOverlappingAnExcludedRange() throws Exception
+    {
+        excludeSelf(notCoveringRange(metadata_tracked, 60));
+        ListenableFuture<MessageDelivery> messageSink = registerOutgoingMessageSink();
+        int messageId = randomInt();
+        handler.doVerb(Message.builder(READ_REQ, trackedRangeRead(50, 60)).from(node1).withId(messageId).build());
+        getAndVerifyResponse(messageSink, messageId, false);
+    }
+
+    @Test
+    public void untrackedKeyspacesIgnoreExclusions() throws Exception
+    {
+        excludeSelf(fullRing(metadata_nonreplicated), KEYSPACE_NONREPLICATED);
+        ListenableFuture<MessageDelivery> messageSink = registerOutgoingMessageSink();
+        int messageId = randomInt();
+        handler.doVerb(Message.builder(READ_REQ, partitionRead(50)).from(node1).withId(messageId).build());
+        getAndVerifyResponse(messageSink, messageId, false);
+    }
+
+    private static void excludeSelf(Range<Token> range)
+    {
+        excludeSelf(range, KEYSPACE_TRACKED);
+    }
+
+    private static void excludeSelf(Range<Token> range, String keyspace)
+    {
+        exclude(ClusterMetadata.current().myNodeId(), keyspace, range);
+    }
+
+    private ReadCommand trackedPartitionRead(int key)
+    {
+        return new StubReadCommand(key, metadata_tracked);
+    }
+
+    private ReadCommand trackedRangeRead(int start, int end)
+    {
+        Range<Token> range = new Range<>(key(metadata_tracked, start).getToken(),
+                                         key(metadata_tracked, end).getToken());
+        return new StubRangeReadCommand(range, metadata_tracked);
     }
 
     private ReadCommand partitionRead(int key)

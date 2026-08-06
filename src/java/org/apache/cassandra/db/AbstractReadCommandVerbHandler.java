@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.db;
 
+import java.util.function.Predicate;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
@@ -30,6 +32,7 @@ import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -146,6 +149,8 @@ public abstract class AbstractReadCommandVerbHandler<T> implements IVerbHandler<
                                                                 localReplica.isTransient() ? "transient" : "full",
                                                                 this));
             }
+
+            metadata = checkNotExcluded(metadata, message, m -> RangeExclusions.isExcluded(m, command.metadata().keyspace, token), token);
         }
         else
         {
@@ -174,8 +179,22 @@ public abstract class AbstractReadCommandVerbHandler<T> implements IVerbHandler<
                                                                 maxTokenLocalReplica.isTransient() ? "transient" : "full",
                                                                 this));
             }
+
+            metadata = checkNotExcluded(metadata, message, m -> RangeExclusions.isExcluded(m, command.metadata().keyspace, range), range);
         }
         return metadata;
+    }
+
+    private ClusterMetadata checkNotExcluded(ClusterMetadata metadata,
+                                             Message<T> message,
+                                             Predicate<ClusterMetadata> isExcluded,
+                                             Object scope)
+    {
+        return RangeExclusions.checkNotExcluded(metadata, message, isExcluded, m -> {
+            ReadCommand command = getCommand(message.payload);
+            return String.format("Cannot serve read of %s.%s over %s: this node is excluded for that range as of epoch %s",
+                                 command.metadata().keyspace, command.metadata().name, scope, m.epoch);
+        });
     }
 
     private static Replica getLocalReplica(ClusterMetadata metadata, Token token, String keyspace)

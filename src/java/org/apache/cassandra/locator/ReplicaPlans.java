@@ -61,6 +61,7 @@ import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexStatusManager;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.StorageService;
@@ -893,6 +894,24 @@ public class ReplicaPlans
     }
 
 
+    public static Predicate<Replica> isNotExcluded(ClusterMetadata metadata, Keyspace keyspace, Token token)
+    {
+        if (!RangeExclusions.hasExclusions(metadata, keyspace.getName()))
+            return replica -> true;
+
+        String keyspaceName = keyspace.getName();
+        return replica -> !RangeExclusions.isExcluded(metadata, keyspaceName, token, replica.endpoint());
+    }
+
+    public static Predicate<Replica> isNotExcluded(ClusterMetadata metadata, Keyspace keyspace, AbstractBounds<PartitionPosition> range)
+    {
+        if (!RangeExclusions.hasExclusions(metadata, keyspace.getName()))
+            return replica -> true;
+
+        String keyspaceName = keyspace.getName();
+        return replica -> !RangeExclusions.isExcluded(metadata, keyspaceName, range, replica.endpoint());
+    }
+
     /**
      * Construct a plan for reading from a single node - this permits no speculation or read-repair
      */
@@ -977,7 +996,7 @@ public class ReplicaPlans
     {
         AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
         ReplicaLayout.ForTokenRead forTokenReadLiveAndDown = ReplicaLayout.forTokenReadSorted(metadata, keyspace, replicationStrategy, tableId, token, coordinator);
-        ReplicaLayout.ForTokenRead forTokenReadLive = forTokenReadLiveAndDown.filter(FailureDetector.isReplicaAlive);
+        ReplicaLayout.ForTokenRead forTokenReadLive = forTokenReadLiveAndDown.filter(FailureDetector.isReplicaAlive.and(isNotExcluded(metadata, keyspace, token)));
         EndpointsForToken candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, forTokenReadLive.all());
         EndpointsForToken contacts = contactForRead(metadata.locator, replicationStrategy, consistencyLevel, retry.equals(AlwaysSpeculativeRetryPolicy.INSTANCE), candidates);
 
@@ -1018,7 +1037,7 @@ public class ReplicaPlans
     {
         AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
         ReplicaLayout.ForRangeRead forRangeReadLiveAndDown = ReplicaLayout.forRangeReadSorted(metadata, keyspace, replicationStrategy, range);
-        ReplicaLayout.ForRangeRead forRangeReadLive = forRangeReadLiveAndDown.filter(FailureDetector.isReplicaAlive);
+        ReplicaLayout.ForRangeRead forRangeReadLive = forRangeReadLiveAndDown.filter(FailureDetector.isReplicaAlive.and(isNotExcluded(metadata, keyspace, range)));
         EndpointsForRange candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, forRangeReadLive.natural());
         EndpointsForRange contacts = contactForRead(metadata.locator, replicationStrategy, consistencyLevel, false, candidates);
 
@@ -1045,6 +1064,9 @@ public class ReplicaPlans
      *   - given range may span multiple vnodes
      *   - endpoints should be alive and satifies consistency requirement.
      *   - each endpoint will be considered as replica of entire token ring, so coordinator can execute request with given range
+     *
+     * Filters excluded replicas here because {@code ScanAllRangesCommandIterator} unions sub-range contacts,
+     * which can include a node excluded for part of the range, and top-K commands skip the verb-handler check.
      */
     public static ReplicaPlan.ForRangeRead forFullRangeRead(Keyspace keyspace,
                                                             ConsistencyLevel consistencyLevel,
@@ -1057,9 +1079,16 @@ public class ReplicaPlans
         for (InetAddressAndPort endpoint : endpointsToContact)
             builder.add(Replica.fullReplica(endpoint, FULL_TOKEN_RANGE), ReplicaCollection.Builder.Conflict.NONE);
 
-        EndpointsForRange contacts = builder.build();
-
         ClusterMetadata metadata = ClusterMetadata.current();
+        EndpointsForRange contacts = builder.build();
+        EndpointsForRange notExcluded = contacts.filter(isNotExcluded(metadata, keyspace, range));
+        if (notExcluded != contacts)
+        {
+            // Re-check consistency level only when filtering removed an excluded replica.
+            assureSufficientLiveReplicasForRead(metadata.locator, replicationStrategy, consistencyLevel, notExcluded);
+            contacts = notExcluded;
+        }
+
         return new ReplicaPlan.ForFullRangeRead(keyspace, replicationStrategy, consistencyLevel, range, contacts, contacts, contacts, vnodeCount, metadata.epoch);
     }
 

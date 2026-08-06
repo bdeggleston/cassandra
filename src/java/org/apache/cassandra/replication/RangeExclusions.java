@@ -25,18 +25,28 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 import javax.annotation.Nonnull;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.NormalizedRanges;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataValue;
 import org.apache.cassandra.tcm.membership.NodeId;
@@ -76,6 +86,80 @@ public class RangeExclusions implements MetadataValue<RangeExclusions>
         checkNotNull(exclusions);
         this.lastModified = lastModified;
         this.exclusions = ImmutableMap.copyOf(exclusions);
+    }
+
+    public static boolean hasExclusions(ClusterMetadata metadata, String keyspace)
+    {
+        if (metadata.rangeExclusions.isEmpty())
+            return false;
+
+        KeyspaceMetadata ksm = metadata.schema.getKeyspaces().getNullable(keyspace);
+        return ksm != null && ksm.replicationStrategy.usesMutationTracking();
+    }
+
+    public static boolean isExcluded(ClusterMetadata metadata, String keyspace, Token token, NodeId nodeId)
+    {
+        return hasExclusions(metadata, keyspace) && metadata.rangeExclusions.isExcluded(nodeId, keyspace, token);
+    }
+
+    public static boolean isExcluded(ClusterMetadata metadata, String keyspace, Token token, InetAddressAndPort endpoint)
+    {
+        return isExcluded(metadata, keyspace, token, metadata.directory.peerId(endpoint));
+    }
+
+    public static boolean isExcluded(ClusterMetadata metadata, String keyspace, Token token)
+    {
+        return isExcluded(metadata, keyspace, token, metadata.myNodeId());
+    }
+
+    public static boolean isExcluded(ClusterMetadata metadata, String keyspace, AbstractBounds<PartitionPosition> range, NodeId nodeId)
+    {
+        return hasExclusions(metadata, keyspace) && metadata.rangeExclusions.isExcluded(nodeId, keyspace, range);
+    }
+
+    public static boolean isExcluded(ClusterMetadata metadata, String keyspace, AbstractBounds<PartitionPosition> range, InetAddressAndPort endpoint)
+    {
+        return isExcluded(metadata, keyspace, range, metadata.directory.peerId(endpoint));
+    }
+
+    public static boolean isExcluded(ClusterMetadata metadata, String keyspace, AbstractBounds<PartitionPosition> range)
+    {
+        return isExcluded(metadata, keyspace, range, metadata.myNodeId());
+    }
+
+    /** Rejects a request if {@code isExcluded} holds, catching up cluster metadata first when the sender's epoch is ahead. */
+    public static ClusterMetadata checkNotExcluded(Message<?> message,
+                                                   Predicate<ClusterMetadata> isExcluded,
+                                                   Function<ClusterMetadata, String> failureMessage)
+    {
+        return checkNotExcluded(ClusterMetadata.current(), message, message.from(), isExcluded, failureMessage);
+    }
+
+    public static ClusterMetadata checkNotExcluded(ClusterMetadata metadata,
+                                                   Message<?> message,
+                                                   Predicate<ClusterMetadata> isExcluded,
+                                                   Function<ClusterMetadata, String> failureMessage)
+    {
+        return checkNotExcluded(metadata, message, message.from(), isExcluded, failureMessage);
+    }
+
+    public static ClusterMetadata checkNotExcluded(ClusterMetadata metadata,
+                                                   Message<?> message,
+                                                   InetAddressAndPort peer,
+                                                   Predicate<ClusterMetadata> isExcluded,
+                                                   Function<ClusterMetadata, String> failureMessage)
+    {
+        if (!isExcluded.test(metadata))
+            return metadata;
+
+        if (message.epoch().isAfter(metadata.epoch))
+        {
+            metadata = ClusterMetadataService.instance().fetchLogFromPeerOrCMS(metadata, peer, message.epoch());
+            if (!isExcluded.test(metadata))
+                return metadata;
+        }
+
+        throw new CoordinatorBehindException(failureMessage.apply(metadata));
     }
 
     @Override
@@ -138,6 +222,12 @@ public class RangeExclusions implements MetadataValue<RangeExclusions>
             return !ranges.isEmpty() && ranges.intersects(range);
         }
 
+        public boolean isExcluded(@Nonnull String keyspace, @Nonnull AbstractBounds<PartitionPosition> bounds)
+        {
+            NormalizedRanges<Token> ranges = ranges(keyspace);
+            return !ranges.isEmpty() && intersects(ranges, bounds);
+        }
+
         public boolean isExcluded(@Nonnull String keyspace)
         {
             return !ranges(keyspace).isEmpty();
@@ -193,6 +283,19 @@ public class RangeExclusions implements MetadataValue<RangeExclusions>
             return NormalizedRanges.normalizedRanges(combined);
         }
 
+        private static boolean intersects(NormalizedRanges<Token> ranges, AbstractBounds<PartitionPosition> bounds)
+        {
+            for (AbstractBounds<PartitionPosition> unwrapped : bounds.unwrap())
+            {
+                for (Range<Token> excluded : ranges)
+                {
+                    if (Range.intersectionAndRemainder(unwrapped, excluded).left != null)
+                        return true;
+                }
+            }
+            return false;
+        }
+
         @Override
         public boolean equals(Object o)
         {
@@ -237,7 +340,6 @@ public class RangeExclusions implements MetadataValue<RangeExclusions>
         };
     }
 
-
     @Nonnull
     public NodeExclusions forNode(@Nonnull NodeId node)
     {
@@ -253,6 +355,11 @@ public class RangeExclusions implements MetadataValue<RangeExclusions>
     public boolean isExcluded(@Nonnull NodeId node, @Nonnull String keyspace, @Nonnull Range<Token> range)
     {
         return forNode(node).isExcluded(keyspace, range);
+    }
+
+    public boolean isExcluded(@Nonnull NodeId node, @Nonnull String keyspace, @Nonnull AbstractBounds<PartitionPosition> bounds)
+    {
+        return forNode(node).isExcluded(keyspace, bounds);
     }
 
     public boolean isExcluded(@Nonnull NodeId node, @Nonnull String keyspace)
@@ -281,7 +388,6 @@ public class RangeExclusions implements MetadataValue<RangeExclusions>
     {
         return exclusions.isEmpty();
     }
-
 
     public RangeExclusions with(@Nonnull Epoch epoch,
                                 @Nonnull NodeId node,

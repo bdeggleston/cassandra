@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.service.paxos;
 
+import java.util.function.Predicate;
+
 import com.google.common.collect.ImmutableMap;
 
 import org.slf4j.Logger;
@@ -38,6 +40,7 @@ import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.CasWriteTimeoutException;
 import org.apache.cassandra.exceptions.CassandraException;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
@@ -49,7 +52,9 @@ import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaLayout;
+import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
@@ -249,10 +254,15 @@ public class CasForwarding
         Token tk = command.partitionKey().getToken();
         EndpointsForToken allReplicas = ReplicaLayout.forTokenWriteLiveAndDown(cm, keyspace, tk)
                                                      .all();
-        EndpointsForToken liveReplicas = allReplicas.filter(FailureDetector.isReplicaAlive);
+
+        // Write placement includes excluded nodes. Filter excluded replicas for mutation-tracked reads.
+        Predicate<Replica> notExcluded = ReplicaPlans.isNotExcluded(cm, keyspace, tk);
+        EndpointsForToken liveReplicas = allReplicas.filter(FailureDetector.isReplicaAlive.and(notExcluded));
 
         InetAddressAndPort localEndpoint = FBUtilities.getBroadcastAddressAndPort();
-        boolean isLocalReplica = allReplicas.contains(localEndpoint);
+        Replica localReplica = allReplicas.byEndpoint().get(localEndpoint);
+
+        boolean isLocalReplica = localReplica != null && notExcluded.test(localReplica);
 
         if (isLocalReplica)
             return null; // Local node is a replica, no forwarding needed
@@ -260,6 +270,13 @@ public class CasForwarding
         // If this request was already forwarded to us and we're not a replica, something is wrong
         if (alreadyForwarded)
         {
+            if (localReplica != null)
+            {
+                logger.debug("Received forwarded consensus read for {} key {} but local node {} is excluded for that range",
+                             keyspaceName, command.partitionKey(), localEndpoint);
+                throw new CoordinatorBehindException("Forwarded consensus read received by a node excluded for the range as of epoch " + cm.epoch);
+            }
+
             logger.error("Received forwarded consensus read for keyspace {} key {} but local node {} is not a replica. Replicas are: {}",
                          keyspaceName, command.partitionKey(), localEndpoint, allReplicas);
             Tracing.trace("ERROR: Received forwarded consensus read but local node is not a replica");
@@ -306,8 +323,30 @@ public class CasForwarding
         }
         catch (Exception e)
         {
+            // Reconstruct CoordinatorBehindException from the wire failure reason so the caller can catch up metadata and retry.
+            if (isCoordinatorBehind(e))
+                throw new CoordinatorBehindException("Forwarded consensus read was refused by " + replicaCoordinator +
+                                                     ", which is at a newer epoch than this coordinator", e);
+
             throw CasForwarding.readForwardingFailure(e, consistencyLevel,
                                                       consistencyLevel.blockFor(keyspace.getReplicationStrategy()));
         }
+    }
+
+    private static boolean isCoordinatorBehind(Throwable t)
+    {
+        for (Throwable cause = t; cause != null; cause = cause.getCause())
+        {
+            if (cause instanceof CoordinatorBehindException)
+                return true;
+
+            if (cause instanceof MessagingService.FailureResponseException
+                && ((MessagingService.FailureResponseException) cause).failureReason() == RequestFailureReason.COORDINATOR_BEHIND)
+                return true;
+
+            if (cause.getCause() == cause)
+                break;
+        }
+        return false;
     }
 }

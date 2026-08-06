@@ -281,6 +281,9 @@ public class Shard
         if (isSealed())
             return;
 
+        if (isLocallyExcluded(token))
+            return;
+
         logs.forEach((id, log) -> {
             MutationSummary.CoordinatorSummary.Builder summaryBuilder = builder.builderForLog(log.logId);
             log.collectOffsetsFor(token, builder.tableId, includePending, summaryBuilder.unreconciled, summaryBuilder.reconciled);
@@ -295,10 +298,31 @@ public class Shard
         if (isSealed())
             return;
 
+        if (isLocallyExcluded(range))
+            return;
+
         logs.forEach((id, log) -> {
             MutationSummary.CoordinatorSummary.Builder summaryBuilder = builder.builderForLog(log.logId);
             log.collectOffsetsFor(range, builder.tableId, includePending, summaryBuilder.unreconciled, summaryBuilder.reconciled);
         });
+    }
+
+    private boolean isLocallyExcluded(Token token)
+    {
+        if (!RangeExclusions.isExcluded(ClusterMetadata.current(), keyspace, token, localNode))
+            return false;
+
+        logger.trace("{} contributing no summary for token {}: this node is excluded for it", this, token);
+        return true;
+    }
+
+    private boolean isLocallyExcluded(AbstractBounds<PartitionPosition> bounds)
+    {
+        if (!RangeExclusions.isExcluded(ClusterMetadata.current(), keyspace, bounds, localNode))
+            return false;
+
+        logger.trace("{} contributing no summary for {}: this node is excluded for part of it", this, bounds);
+        return true;
     }
 
     void collectLocallyMissingMutations(Offsets remoteOffsets, Log2OffsetsMap.Mutable into)

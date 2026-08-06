@@ -21,7 +21,12 @@ package org.apache.cassandra.service.reads.range;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -45,9 +50,13 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.ReplicationType;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.transformations.AlterRangeExclusions;
 
 import static org.apache.cassandra.ServerTestUtils.markCMS;
 import static org.apache.cassandra.ServerTestUtils.recreateCMS;
@@ -76,7 +85,9 @@ import static org.junit.Assert.assertNull;
 public class ReplicaPlanMergerTest
 {
     private static final String KEYSPACE = "ReplicaPlanMergerTest";
+    private static final String TRACKED_KEYSPACE = "ReplicaPlanMergerTestTracked";
     private static Keyspace keyspace;
+    private static Keyspace trackedKeyspace;
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException, UnknownHostException
@@ -86,7 +97,11 @@ public class ReplicaPlanMergerTest
         StorageService.instance.setPartitionerUnsafe(Murmur3Partitioner.instance);
         recreateCMS();
         SchemaLoader.createKeyspace(KEYSPACE, KeyspaceParams.simple(2));
+        SchemaLoader.createKeyspace(TRACKED_KEYSPACE,
+                                    KeyspaceParams.simple(2, ReplicationType.tracked),
+                                    SchemaLoader.standardCFMD(TRACKED_KEYSPACE, "t1"));
         keyspace = Keyspace.open(KEYSPACE);
+        trackedKeyspace = Keyspace.open(TRACKED_KEYSPACE);
         // ensure all endpoints used in the tests are located in the same DC
         Location local = DatabaseDescriptor.getLocator().local();
         for (int i = 1; i <= 3; i++)
@@ -466,6 +481,84 @@ public class ReplicaPlanMergerTest
     private static PartitionPosition min()
     {
         return testPartitioner().getMinimumToken().minKeyBound();
+    }
+
+    @Test
+    public void excludedReplicaIsDroppedOnlyFromTheSubRangesItOverlaps()
+    {
+        new TokenUpdater().withTokens("127.0.0.1", 10)
+                          .withTokens("127.0.0.2", 20)
+                          .withTokens("127.0.0.3", 30)
+                          .update();
+
+        Range<PartitionPosition> excluded = range(max(10), max(20));
+        InetAddressAndPort victim = contactsFor(excluded).iterator().next();
+
+        Map<AbstractBounds<PartitionPosition>, Set<InetAddressAndPort>> before = contactsPerSubRange();
+        exclude(victim, new Range<>(new Murmur3Partitioner.LongToken(10), new Murmur3Partitioner.LongToken(20)));
+        Map<AbstractBounds<PartitionPosition>, Set<InetAddressAndPort>> after = contactsPerSubRange();
+
+        assertEquals("the exclusion must not change how the ring is split", before.keySet(), after.keySet());
+        for (AbstractBounds<PartitionPosition> subRange : before.keySet())
+        {
+            if (subRange.equals(excluded))
+                assertFalse("excluded from " + subRange, after.get(subRange).contains(victim));
+            else
+                assertEquals("unchanged for " + subRange, before.get(subRange), after.get(subRange));
+        }
+    }
+
+    @Test
+    public void mergingDoesNotResurrectAnExcludedReplica()
+    {
+        new TokenUpdater().withTokens("127.0.0.1", 10)
+                          .withTokens("127.0.0.2", 20)
+                          .withTokens("127.0.0.3", 30)
+                          .update();
+
+        Range<PartitionPosition> excluded = range(max(10), max(20));
+        InetAddressAndPort victim = contactsFor(excluded).iterator().next();
+        exclude(victim, new Range<>(new Murmur3Partitioner.LongToken(10), new Murmur3Partitioner.LongToken(20)));
+
+        try (ReplicaPlanIterator originals = new ReplicaPlanIterator(range(min(), min()), null, trackedKeyspace, null, ANY);
+             ReplicaPlanMerger merger = new ReplicaPlanMerger(originals, trackedKeyspace, null, ONE))
+        {
+            while (merger.hasNext())
+            {
+                ReplicaPlan.ForRangeRead plan = merger.next();
+                if (plan.range().intersects(Collections.singletonList(excluded)))
+                    assertFalse("merged range " + plan.range() + " covers the exclusion but still contacts " + victim,
+                                plan.contacts().endpoints().contains(victim));
+            }
+        }
+    }
+
+    private static void exclude(InetAddressAndPort endpoint, Range<Token> range)
+    {
+        NodeId node = ClusterMetadata.current().directory.peerId(endpoint);
+        ClusterMetadataService.instance()
+                              .commit(AlterRangeExclusions.add(node, TRACKED_KEYSPACE, Collections.singletonList(range)));
+    }
+
+    private static Set<InetAddressAndPort> contactsFor(AbstractBounds<PartitionPosition> subRange)
+    {
+        Set<InetAddressAndPort> contacts = contactsPerSubRange().get(subRange);
+        assertNotNull("no plan was built for " + subRange, contacts);
+        return contacts;
+    }
+
+    private static Map<AbstractBounds<PartitionPosition>, Set<InetAddressAndPort>> contactsPerSubRange()
+    {
+        Map<AbstractBounds<PartitionPosition>, Set<InetAddressAndPort>> contacts = new LinkedHashMap<>();
+        try (ReplicaPlanIterator plans = new ReplicaPlanIterator(range(min(), min()), null, trackedKeyspace, null, ANY))
+        {
+            while (plans.hasNext())
+            {
+                ReplicaPlan.ForRangeRead plan = plans.next();
+                contacts.put(plan.range(), new HashSet<>(plan.contacts().endpoints()));
+            }
+        }
+        return contacts;
     }
 
     private static PartitionPosition max(int key)

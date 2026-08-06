@@ -86,6 +86,7 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.locator.ReplicaLayout.ForTokenWrite;
 import org.apache.cassandra.locator.ReplicaPlan.ForRead;
+import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.metrics.ClientRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.net.Message;
@@ -483,9 +484,11 @@ public class Paxos
             ReplicaLayout.ForTokenWrite electorate = consistencyForConsensus.isDatacenterLocal()
                                                      ? all.filter(InOurDc.replicas()) : all;
 
-            EndpointsForToken live = all.all().filter(isReplicaAlive);
-            return new Participants(metadata.epoch, Keyspace.open(table.keyspace), consistencyForConsensus, all, electorate, live,
-                                    (cm) -> get(cm, table, actualToken, consistencyForConsensus));
+            Keyspace keyspace = Keyspace.open(table.keyspace);
+            Predicate<Replica> notExcluded = ReplicaPlans.isNotExcluded(metadata, keyspace, actualToken);
+            EndpointsForToken live = all.all().filter(isReplicaAlive.and(notExcluded));
+            return new Participants(metadata.epoch, keyspace, consistencyForConsensus, all, electorate, live,
+                                    (cm) -> get(cm, table, actualToken, consistencyForConsensus, isReplicaAlive));
         }
 
         static Participants get(TableMetadata table, Token token, ConsistencyLevel consistencyForConsensus)

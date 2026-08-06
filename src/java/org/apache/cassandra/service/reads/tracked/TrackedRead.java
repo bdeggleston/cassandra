@@ -74,12 +74,14 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.replication.MutationTrackingService;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.replication.Version;
 import org.apache.cassandra.replication.VersionedSerializer;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.Dispatcher.RequestTime;
 import org.apache.cassandra.utils.ArraySerializers;
@@ -273,46 +275,58 @@ public abstract class TrackedRead<E extends Endpoints<E>, P extends ReplicaPlan.
         }
     }
 
-    private static <E extends Endpoints<E>> int[] endpointsToHostIds(E endpoints)
+    private static <E extends Endpoints<E>> int[] endpointsToHostIds(ClusterMetadata metadata, E endpoints)
     {
         int[] hostids = new int[endpoints.size()];
         int idx = 0;
-        ClusterMetadata metadata = ClusterMetadata.current();
         for (Replica replica : endpoints)
             hostids[idx++] = metadata.directory.peerId(replica.endpoint()).id();
         return hostids;
     }
 
-    private static int endpointToHostId(Replica replica)
+    private static int endpointToHostId(ClusterMetadata metadata, Replica replica)
     {
-        ClusterMetadata metadata = ClusterMetadata.current();
         return metadata.directory.peerId(replica.endpoint()).id();
     }
 
-    private void start(Dispatcher.RequestTime requestTime, Consumer<PartialTrackedRead> partialReadConsumer, TrackedLocalReads.Completer completer)
+    private void start(Dispatcher.RequestTime requestTime, Consumer<PartialTrackedRead> partialReadConsumer, TrackedLocalReads.Completer completer, boolean requireLocal)
     {
-        // TODO: skip local coordination if this node knows its recovering from an outage
+        ClusterMetadata metadata = ClusterMetadata.current();
+
         // TODO: read speculation
+        E selected = replicaPlan.contacts().filter(r -> FailureDetector.instance.isAlive(r.endpoint()) && !isExcluded(metadata, r.endpoint()));
+
         Replica localReplica = replicaPlan.lookup(FBUtilities.getBroadcastAddressAndPort());
+        // Coordinate as a non-replica when locally excluded.
+        if (localReplica != null && isLocallyExcluded(metadata))
+        {
+            logger.debug("Not coordinating {} from local data: this node is excluded as of epoch {}", readId, metadata.epoch);
+            localReplica = null;
+        }
+
         if (localReplica != null)
             readMetrics.localRequests.mark();
         else
             readMetrics.remoteRequests.mark();
 
-        // create an id
-        // select data node
-        // select summary nodes
-        E selected = replicaPlan.contacts().filter(r -> FailureDetector.instance.isAlive(r.endpoint()));
         if (selected.size() < replicaPlan.readQuorum())
             throw new UnavailableException(String.format("Insufficient replicas available for read (%d < %d)", selected.size(), replicaPlan.readQuorum()),
                                            replicaPlan.consistencyLevel(), selected.size(), replicaPlan.readQuorum());
-        Replica dataReplica = localReplica != null && localReplica.isFull()
+
+        boolean localIsEligible = localReplica != null && localReplica.isFull();
+
+        if (requireLocal && !localIsEligible)
+            throw new IllegalStateException(String.format("%s requires local coordination but this node is not an " +
+                                                          "eligible data replica for it (local replica: %s)",
+                                                          this, localReplica));
+
+        Replica dataReplica = localIsEligible
                             ? localReplica
                             : Iterables.getOnlyElement(selected.filter(Replica::isFull, 1));
         E summaryReplicas = selected.filter(r -> r != dataReplica);
 
-        int dataNode = endpointToHostId(dataReplica);
-        int[] summaryNodes = endpointsToHostIds(summaryReplicas);
+        int dataNode = endpointToHostId(metadata, dataReplica);
+        int[] summaryNodes = endpointsToHostIds(metadata, summaryReplicas);
 
         if (dataReplica == localReplica)
         {
@@ -321,7 +335,7 @@ public abstract class TrackedRead<E extends Endpoints<E>, P extends ReplicaPlan.
                 AsyncPromise<TrackedDataResponse> promise;
                 try
                 {
-                    promise = MutationTrackingService.instance().localReads().beginRead(readId, ClusterMetadata.current(), command, consistencyLevel, summaryNodes, requestTime, partialReadConsumer, completer);
+                    promise = MutationTrackingService.instance().localReads().beginRead(readId, metadata, command, consistencyLevel, summaryNodes, requestTime, partialReadConsumer, completer);
                 }
                 catch (Throwable t)
                 {
@@ -374,12 +388,12 @@ public abstract class TrackedRead<E extends Endpoints<E>, P extends ReplicaPlan.
 
     public void start(Dispatcher.RequestTime requestTime)
     {
-        start(requestTime, null, TrackedLocalReads.Completer.DEFAULT);
+        start(requestTime, null, TrackedLocalReads.Completer.DEFAULT, false);
     }
 
     public void startLocal(Dispatcher.RequestTime requestTime, Consumer<PartialTrackedRead> partialReadConsumer, TrackedLocalReads.Completer completer)
     {
-        start(requestTime, partialReadConsumer, completer);
+        start(requestTime, partialReadConsumer, completer, true);
     }
 
     private void onResponse(TrackedDataResponse response)
@@ -403,6 +417,29 @@ public abstract class TrackedRead<E extends Endpoints<E>, P extends ReplicaPlan.
     public boolean invokeOnFailure()
     {
         return true;
+    }
+
+
+    private boolean isExcluded(ClusterMetadata metadata, NodeId node)
+    {
+        String keyspace = command.metadata().keyspace;
+        return command instanceof SinglePartitionReadCommand
+               ? RangeExclusions.isExcluded(metadata, keyspace, ((SinglePartitionReadCommand) command).partitionKey().getToken(), node)
+               : RangeExclusions.isExcluded(metadata, keyspace, command.dataRange().keyRange(), node);
+    }
+
+    private boolean isExcluded(ClusterMetadata metadata, InetAddressAndPort endpoint)
+    {
+        return isExcluded(metadata, metadata.directory.peerId(endpoint));
+    }
+
+    private boolean isLocallyExcluded(ClusterMetadata metadata)
+    {
+        NodeId self = metadata.myNodeId();
+        if (self == null)
+            return false;
+
+        return isExcluded(metadata, self);
     }
 
     public Future<TrackedDataResponse> future()

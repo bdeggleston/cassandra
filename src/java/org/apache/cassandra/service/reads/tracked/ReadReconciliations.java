@@ -22,6 +22,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
 
@@ -121,9 +122,13 @@ public class ReadReconciliations implements ExpiredStatePurger.Expireable
 
         static QuorumChecker forRead(ReplicaPlan.AbstractForRead<?, ?> plan)
         {
+            ClusterMetadata metadata = ClusterMetadata.current();
+            Predicate<Replica> notExcluded = plan instanceof ReplicaPlan.ForTokenRead
+                                             ? ReplicaPlans.isNotExcluded(metadata, plan.keyspace(), ((ReplicaPlan.ForTokenRead) plan).liveAndDown().token())
+                                             : ReplicaPlans.isNotExcluded(metadata, plan.keyspace(), ((ReplicaPlan.ForRangeRead) plan).range());
             Endpoints<?> planReplicas = plan.consistencyLevel().isDatacenterLocal()
-                                        ? plan.liveAndDown().filter(InOurDc.replicas())
-                                        : plan.liveAndDown();
+                                        ? plan.liveAndDown().filter(InOurDc.replicas().and(notExcluded))
+                                        : plan.liveAndDown().filter(notExcluded);
             return endpoints -> ReplicaPlans.isSufficientLiveReplicasForRead(
                 ClusterMetadata.current().locator,
                 plan.replicationStrategy(),

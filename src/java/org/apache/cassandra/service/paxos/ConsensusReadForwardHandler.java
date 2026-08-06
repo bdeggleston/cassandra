@@ -25,12 +25,14 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.CassandraException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.ClientWarn;
@@ -73,6 +75,8 @@ public class ConsensusReadForwardHandler implements IVerbHandler<ConsensusReadFo
             // Create a Group from the single command for reading
             SinglePartitionReadCommand.Group group = SinglePartitionReadCommand.Group.one(command);
 
+            checkNotExcluded(message, command);
+
             // Execute the read using StorageProxy.read() which will:
             // 1. Check forwarding (returns null since we're on a replica)
             // 2. Execute the consensus read with the appropriate protocol
@@ -110,5 +114,17 @@ public class ConsensusReadForwardHandler implements IVerbHandler<ConsensusReadFo
         {
             ClientWarn.instance.resetWarnings();
         }
+    }
+
+    private static void checkNotExcluded(Message<ConsensusReadForwardRequest> message, SinglePartitionReadCommand command)
+    {
+        String keyspace = command.metadata().keyspace;
+        Token token = command.partitionKey().getToken();
+        RangeExclusions.checkNotExcluded(message, m -> RangeExclusions.isExcluded(m, keyspace, token), m -> {
+            logger.trace("Refusing forwarded consensus read of {}.{} for {}: this node is excluded for that range as of epoch {}",
+                         keyspace, command.metadata().name, command.partitionKey(), m.epoch);
+            return String.format("Cannot serve forwarded consensus read of %s.%s: this node is excluded for that range as of epoch %s",
+                                 keyspace, command.metadata().name, m.epoch);
+        });
     }
 }

@@ -32,13 +32,16 @@ import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.SimpleBuilders;
+import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.ReplicationType;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -57,6 +60,7 @@ public class SealedShardTrafficTest
 {
     private static final String TEST_KEYSPACE = "sealed_shard_traffic_ks";
     private static final String TEST_TABLE = "test_table";
+    private static final String WRITTEN_KEY = "k";
     private static final InetAddressAndPort PEER = InetAddressAndPort.getByNameUnchecked("127.0.0.2");
     private static final InetAddressAndPort REGISTERED = FBUtilities.getBroadcastAddressAndPort();
 
@@ -105,7 +109,7 @@ public class SealedShardTrafficTest
     private static Mutation mutationWithId(MutationId id)
     {
         TableMetadata table = Schema.instance.getTableMetadata(TEST_KEYSPACE, TEST_TABLE);
-        DecoratedKey key = table.partitioner.decorateKey(ByteBufferUtil.bytes("k"));
+        DecoratedKey key = table.partitioner.decorateKey(ByteBufferUtil.bytes(WRITTEN_KEY));
         SimpleBuilders.MutationBuilder builder = new SimpleBuilders.MutationBuilder(id, TEST_KEYSPACE, key);
         builder.update(table).row("c").add("val", "v");
         return builder.build();
@@ -270,6 +274,89 @@ public class SealedShardTrafficTest
         withLocalExclusion(range("A", "B"), () ->
             assertTrue("an exclusion elsewhere in the ring is irrelevant to this shard",
                        service.servesMutations(id.asLogId(), REGISTERED)));
+    }
+
+    @Test
+    public void anExcludedNodeContributesNoSummary()
+    {
+        MutationTrackingService service = serviceWithOneShard();
+        Shard shard = onlyShard(service);
+        write(shard);
+
+        Token written = writtenToken();
+        assertFalse(
+                    summaryForKey(shard, written).isEmpty());
+
+        withLocalExclusion(covering(written), () -> {
+            assertTrue("an excluded node must contribute no summary for a token it is excluded for",
+                       summaryForKey(shard, written).isEmpty());
+            assertTrue(
+                       summaryForRange(shard, rowRangeEndingAt(written)).isEmpty());
+        });
+
+        assertFalse(summaryForKey(shard, written).isEmpty());
+    }
+
+    @Test
+    public void exclusionForOneRangeDoesNotStopSummarisingAnother()
+    {
+        MutationTrackingService service = serviceWithOneShard();
+        Shard shard = onlyShard(service);
+        write(shard);
+
+        Token written = writtenToken();
+        withLocalExclusion(notCovering(written), () -> {
+            assertFalse("an exclusion elsewhere in the ring must not suppress this shard's summary",
+                        summaryForKey(shard, written).isEmpty());
+            assertFalse(
+                        summaryForRange(shard, rowRangeEndingAt(written)).isEmpty());
+        });
+    }
+
+    private static void write(Shard shard)
+    {
+        Mutation mutation = mutationWithId(shard.nextMutationId());
+        assertTrue(shard.startWriting(mutation));
+        shard.finishWriting(mutation);
+    }
+
+    private static Token writtenToken()
+    {
+        return tk(WRITTEN_KEY);
+    }
+
+    private static Range<Token> covering(Token token)
+    {
+        return new Range<>(DatabaseDescriptor.getPartitioner().getMinimumToken(), token);
+    }
+
+    private static Range<Token> notCovering(Token token)
+    {
+        return new Range<>(token, DatabaseDescriptor.getPartitioner().getMinimumToken());
+    }
+
+    private static AbstractBounds<PartitionPosition> rowRangeEndingAt(Token token)
+    {
+        return Range.makeRowRange(DatabaseDescriptor.getPartitioner().getMinimumToken(), token);
+    }
+
+    private static MutationSummary summaryForKey(Shard shard, Token token)
+    {
+        MutationSummary.Builder builder = new MutationSummary.Builder(tableId());
+        shard.addSummaryForKey(token, false, builder);
+        return builder.build();
+    }
+
+    private static MutationSummary summaryForRange(Shard shard, AbstractBounds<PartitionPosition> range)
+    {
+        MutationSummary.Builder builder = new MutationSummary.Builder(tableId());
+        shard.addSummaryForRange(range, false, builder);
+        return builder.build();
+    }
+
+    private static TableId tableId()
+    {
+        return Schema.instance.getTableMetadata(TEST_KEYSPACE, TEST_TABLE).id;
     }
 
     private static void withLocalExclusion(Range<Token> excluded, Runnable body)

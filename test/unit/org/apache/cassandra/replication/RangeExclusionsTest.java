@@ -30,6 +30,11 @@ import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.ExcludingBounds;
+import org.apache.cassandra.dht.IncludingExcludingBounds;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.NormalizedRanges;
 import org.apache.cassandra.dht.Range;
@@ -75,6 +80,16 @@ public class RangeExclusionsTest
         return new Range<>(token(left), token(right));
     }
 
+    private static AbstractBounds<PartitionPosition> subRange(long left, long right)
+    {
+        return Range.makeRowRange(token(left), token(right));
+    }
+
+    private static AbstractBounds<PartitionPosition> singleToken(long t)
+    {
+        return new Bounds<>(token(t).minKeyBound(), token(t).minKeyBound());
+    }
+
     private static RangeExclusions excluding(NodeId node, String keyspace, Range<Token>... ranges)
     {
         return RangeExclusions.EMPTY.with(E1, node, keyspace, Arrays.asList(ranges));
@@ -89,6 +104,7 @@ public class RangeExclusionsTest
         assertFalse(exclusions.isExcluded(N1, KS));
         assertFalse(exclusions.isExcluded(N1, KS, token(15)));
         assertFalse(exclusions.isExcluded(N1, KS, range(10, 20)));
+        assertFalse(exclusions.isExcluded(N1, KS, subRange(10, 20)));
         assertTrue(exclusions.excludedRanges(N1, KS).isEmpty());
     }
 
@@ -146,6 +162,89 @@ public class RangeExclusionsTest
         assertFalse(exclusions.isExcluded(N1, KS, range(20, 30)));
         assertFalse(exclusions.isExcluded(N1, KS, range(0, 10)));
         assertFalse(exclusions.isExcluded(N1, KS, token(30)));
+    }
+
+    @Test
+    public void subRangeBoundsAgreeWithTheEquivalentTokenRange()
+    {
+        RangeExclusions exclusions = excluding(N1, KS, range(10, 20));
+
+        assertTrue(exclusions.isExcluded(N1, KS, subRange(10, 20)));
+        assertTrue(exclusions.isExcluded(N1, KS, subRange(15, 25)));
+        assertTrue(exclusions.isExcluded(N1, KS, subRange(0, 30)));
+        assertFalse(exclusions.isExcluded(N1, KS, subRange(30, 40)));
+    }
+
+    @Test
+    public void aBoundAbuttingAnExcludedRangeDoesNotOverlapIt()
+    {
+        RangeExclusions exclusions = excluding(N1, KS, range(10, 20));
+
+        assertFalse("(20, 30] abuts (10, 20] without overlapping it",
+                    exclusions.isExcluded(N1, KS, subRange(20, 30)));
+        assertFalse("a CQL token(k) > 20 AND token(k) < 30 does not overlap it either",
+                    exclusions.isExcluded(N1, KS, new ExcludingBounds<>(token(20).maxKeyBound(), token(30).minKeyBound())));
+        assertFalse("(0, 10] abuts (10, 20] from below",
+                    exclusions.isExcluded(N1, KS, subRange(0, 10)));
+    }
+
+    @Test
+    public void anInclusiveBoundOnAnExcludedRangesEdgeOverReports()
+    {
+        RangeExclusions exclusions = excluding(N1, KS, range(10, 20));
+
+        assertTrue(exclusions.isExcluded(N1, KS, new Bounds<>(token(20).maxKeyBound(), token(30).maxKeyBound())));
+    }
+
+    @Test
+    public void anInclusiveLeftBoundCoversItsOwnToken()
+    {
+        RangeExclusions exclusions = excluding(N1, KS, range(10, 20));
+
+        assertTrue("keys of token 20 are inside (10, 20] and inside [20, 30], so this must not under-report",
+                   exclusions.isExcluded(N1, KS, new Bounds<>(token(20).minKeyBound(), token(30).maxKeyBound())));
+        assertTrue(exclusions.isExcluded(N1, KS, new IncludingExcludingBounds<>(token(20).minKeyBound(), token(30).minKeyBound())));
+    }
+
+    @Test
+    public void singleTokenBoundsAreTestedAsAToken()
+    {
+        RangeExclusions exclusions = excluding(N1, KS, range(10, 20));
+
+        assertTrue(exclusions.isExcluded(N1, KS, singleToken(15)));
+        assertFalse("a single token outside the exclusion must not be read as the whole ring",
+                    exclusions.isExcluded(N1, KS, singleToken(30)));
+    }
+
+    @Test
+    public void fullRingBoundsIntersectAnyExclusion()
+    {
+        Token min = Murmur3Partitioner.instance.getMinimumToken();
+        AbstractBounds<PartitionPosition> fullRing = new Bounds<>(min.minKeyBound(), min.maxKeyBound());
+
+        assertTrue(excluding(N1, KS, range(10, 20)).isExcluded(N1, KS, fullRing));
+        assertFalse("a full ring read is only excluded if something is",
+                    RangeExclusions.EMPTY.isExcluded(N1, KS, fullRing));
+    }
+
+    @Test
+    public void boundsRunningToTheEndOfTheRingAreCovered()
+    {
+        long min = Long.MIN_VALUE;
+        RangeExclusions exclusions = excluding(N1, KS, range(100, min));
+
+        assertTrue(exclusions.isExcluded(N1, KS, subRange(150, min)));
+        assertTrue(exclusions.isExcluded(N1, KS, subRange(100, min)));
+        assertFalse(exclusions.isExcluded(N1, KS, subRange(50, 100)));
+    }
+
+    @Test
+    public void boundsAreScopedPerNodeAndKeyspace()
+    {
+        RangeExclusions exclusions = excluding(N1, KS, range(10, 20));
+
+        assertFalse("another node should be unaffected", exclusions.isExcluded(N2, KS, subRange(10, 20)));
+        assertFalse("another keyspace should be unaffected", exclusions.isExcluded(N1, OTHER_KS, subRange(10, 20)));
     }
 
     @Test

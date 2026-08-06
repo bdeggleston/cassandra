@@ -36,15 +36,20 @@ import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.metrics.ReadRepairMetrics;
 import org.apache.cassandra.replication.ExpiredStatePurger;
 import org.apache.cassandra.replication.Log2OffsetsMap;
 import org.apache.cassandra.replication.MutationSummary;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.replication.ShortMutationId;
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
@@ -110,10 +115,12 @@ public class TrackedLocalReads implements ExpiredStatePurger.Expireable
 
         if (command instanceof SinglePartitionReadCommand)
         {
+            Token token = ((SinglePartitionReadCommand) command).partitionKey().getToken();
+            refuseIfExcluded(metadata, keyspace, readId, token);
             replicaPlan = ReplicaPlans.forRead(metadata,
                                                keyspace,
                                                command.metadata().id,
-                                               ((SinglePartitionReadCommand) command).partitionKey().getToken(),
+                                               token,
                                                command.indexQueryPlan(),
                                                consistencyLevel,
                                                retry,
@@ -121,18 +128,52 @@ public class TrackedLocalReads implements ExpiredStatePurger.Expireable
         }
         else
         {
+            AbstractBounds<PartitionPosition> range = command.dataRange().keyRange();
+            refuseIfExcluded(metadata, keyspace, readId, range);
             // TODO: confirm range we're reading doesn't span multiple replica sets
-            replicaPlan = ReplicaPlans.forRangeRead(keyspace,
+            replicaPlan = ReplicaPlans.forRangeRead(metadata,
+                                                    keyspace,
                                                     command.metadata().id,
                                                     command.indexQueryPlan(),
                                                     consistencyLevel,
-                                                    command.dataRange().keyRange(),
-                                                    1);
+                                                    range,
+                                                    1,
+                                                    true);
         }
         // TODO: confirm all summaryNodes are present in the replica plan
         AsyncPromise<TrackedDataResponse> promise = new AsyncPromise<>();
         beginReadInternal(readId, command, replicaPlan, summaryNodes, requestTime, promise, partialReadConsumer, completer);
         return promise;
+    }
+
+    private static void refuse(ClusterMetadata metadata,
+                               Keyspace keyspace,
+                               TrackedRead.Id readId,
+                               Object scope)
+    {
+        logger.debug("Refusing local read {} over {}: this node is excluded for it as of epoch {}",
+                     readId, scope, metadata.epoch);
+        throw new CoordinatorBehindException(String.format("Cannot serve local read of %s over %s: this node is " +
+                                                           "excluded for that range as of epoch %s",
+                                                           keyspace.getName(), scope, metadata.epoch));
+    }
+
+    private static void refuseIfExcluded(ClusterMetadata metadata,
+                                         Keyspace keyspace,
+                                         TrackedRead.Id readId,
+                                         Token token)
+    {
+        if (RangeExclusions.isExcluded(metadata, keyspace.getName(), token, metadata.myNodeId()))
+            refuse(metadata, keyspace, readId, token);
+    }
+
+    private static void refuseIfExcluded(ClusterMetadata metadata,
+                                         Keyspace keyspace,
+                                         TrackedRead.Id readId,
+                                         AbstractBounds<PartitionPosition> range)
+    {
+        if (RangeExclusions.isExcluded(metadata, keyspace.getName(), range, metadata.myNodeId()))
+            refuse(metadata, keyspace, readId, range);
     }
 
     // TODO (expected): skip local summaries and reconcile when summaryNodes is empty (e.g. for CL.ONE)
