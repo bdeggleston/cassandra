@@ -50,6 +50,7 @@ import org.apache.cassandra.locator.RangesByEndpoint;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.replication.MutationTrackingShards;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.replication.SealingCoordinator;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
@@ -279,6 +280,10 @@ public class Move extends MultiStepOperation<Epoch>
                             Replica source = e.getValue();
                             logger.info("Stream source: {} destination: {}", source, destination);
                             assert !source.endpoint().equals(destination.endpoint()) : String.format("Source %s should not be the same as destionation %s", source, destination);
+
+                            if (RangeExclusions.isExcluded(metadata, ks.name, destination.range(), source.endpoint()))
+                                throw new IllegalStateException(String.format("Cannot move range %s of keyspace %s: source %s is excluded for that range",
+                                                                             destination.range(), ks.name, source.endpoint()));
                             if (source.isSelf())
                                 streamPlan.transferRanges(destination.endpoint(), ks.name, RangesAtEndpoint.of(destination), cfNames);
                             else if (destination.isSelf())

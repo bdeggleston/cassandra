@@ -42,6 +42,8 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.IVerbHandler;
@@ -50,6 +52,9 @@ import org.apache.cassandra.repair.RepairJob;
 import org.apache.cassandra.repair.SyncStat;
 import org.apache.cassandra.repair.SyncTask;
 import org.apache.cassandra.repair.SyncTasks;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.TimeUUID;
@@ -76,12 +81,38 @@ public class TransferTrackingService
     private final Map<ShortMutationId, CoordinatedTransfer> coordinating = new ConcurrentHashMap<>();
     private final Map<TimeUUID, PendingLocalTransfer> local = new ConcurrentHashMap<>();
 
+    private final ChangeListener.Async tcmListener = new ChangeListener.Async()
+    {
+        @Override
+        public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
+        {
+            if (next.rangeExclusions == prev.rangeExclusions)
+                return;
+
+            for (RangeExclusions.NewlyExcluded excluded : RangeExclusions.newlyExcluded(prev.rangeExclusions, next.rangeExclusions))
+            {
+                if (excluded.node.equals(next.myNodeId()))
+                    purgeCoordinatedOver(excluded.keyspace, excluded.ranges);
+            }
+        }
+    };
+
     final ExecutorPlus executor = executorFactory().pooled("LocalTrackedTransfers", Integer.MAX_VALUE);
 
     private static final TransferTrackingService instance = new TransferTrackingService();
     public static TransferTrackingService instance()
     {
         return instance;
+    }
+
+    public void start()
+    {
+        ClusterMetadataService.instance().log().addListener(tcmListener);
+    }
+
+    public void stop()
+    {
+        ClusterMetadataService.instance().log().removeListener(tcmListener);
     }
 
     void save(TrackedImportTransfer transfer)
@@ -233,6 +264,15 @@ public class TransferTrackingService
                 for (Pair<SyncStat, TrackedRepairTransfer> pair : transfersToActivate)
                 {
                     TrackedRepairTransfer transfer = pair.right;
+                    if (transfer == null)
+                    {
+                        logger.warn("Cannot activate transfer {} for repair sync: transfer is not tracked",
+                                    pair.left.transferId);
+                        activationFuture.tryFailure(new RuntimeException(String.format(
+                            "Cannot activate transfer %s for repair sync: transfer is not tracked",
+                            pair.left.transferId)));
+                        return;
+                    }
 
                     try
                     {
@@ -260,25 +300,34 @@ public class TransferTrackingService
                 try
                 {
                     Set<ShortMutationId> transferIds = new HashSet<>();
-                    for (SyncTask task : job.getSyncTasks())
+                    if (job != null && job.getSyncTasks() != null)
                     {
-                        ShortMutationId transferId = task.getTransferId();
-                        Preconditions.checkNotNull(transferId);
-                        transferIds.add(transferId);
+                        for (SyncTask task : job.getSyncTasks())
+                        {
+                            ShortMutationId transferId = task.getTransferId();
+                            Preconditions.checkNotNull(transferId);
+                            transferIds.add(transferId);
 
-                        TimeUUID planId = task.getPlanId();
-                        if (planId == null)
-                            continue;
+                            TimeUUID planId = task.getPlanId();
+                            if (planId == null)
+                                continue;
 
-                        CoordinatedTransfer transfer = coordinating.get(transferId);
-                        Pair<InetAddressAndPort, InetAddressAndPort> pair = Pair.create(task.nodePair().coordinator, task.nodePair().peer);
-                        transfer.streamResults.put(pair, CoordinatedTransfer.SingleTransferResult.Init().streamFailed(planId));
-                        transfer.streamResults.put(pair.reverse(), CoordinatedTransfer.SingleTransferResult.Init().streamFailed(planId));
+                            CoordinatedTransfer transfer = coordinating.get(transferId);
+                            if (transfer == null)
+                                continue;
+
+                            Pair<InetAddressAndPort, InetAddressAndPort> pair = Pair.create(task.nodePair().coordinator, task.nodePair().peer);
+                            transfer.streamResults.put(pair, CoordinatedTransfer.SingleTransferResult.Init().streamFailed(planId));
+                            transfer.streamResults.put(pair.reverse(), CoordinatedTransfer.SingleTransferResult.Init().streamFailed(planId));
+                        }
                     }
 
                     for (ShortMutationId transferId : transferIds)
                     {
                         CoordinatedTransfer transfer = coordinating.get(transferId);
+                        if (transfer == null)
+                            continue;
+
                         try
                         {
                             transfer.notifyFailure();
@@ -362,6 +411,54 @@ public class TransferTrackingService
         {
             lock.writeLock().unlock();
         }
+    }
+
+    @VisibleForTesting
+    int purgeCoordinatedOver(String keyspace, Collection<Range<Token>> ranges)
+    {
+        List<CoordinatedTransfer> affected = new ArrayList<>();
+        lock.readLock().lock();
+        try
+        {
+            for (CoordinatedTransfer transfer : coordinating.values())
+            {
+                if (!keyspace.equals(transfer.keyspace) || transfer.hasStartedCommit())
+                    continue;
+                for (Range<Token> excluded : ranges)
+                {
+                    if (transfer.range.intersects(excluded))
+                    {
+                        affected.add(transfer);
+                        break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            lock.readLock().unlock();
+        }
+
+        int purged = 0;
+        for (CoordinatedTransfer transfer : affected)
+        {
+            if (transfer.hasStartedCommit())
+                continue;
+
+            logger.warn("{} Purging coordinated transfer: this node is excluded for ranges {} of {}, so it may no longer " +
+                        "supply them", transfer.logPrefix(), ranges, keyspace);
+            try
+            {
+                transfer.notifyFailure();
+            }
+            catch (Throwable t)
+            {
+                logger.error("{} Failed to notify peers of transfer failure", transfer.logPrefix(), t);
+            }
+            purge(transfer);
+            purged++;
+        }
+        return purged;
     }
 
     @VisibleForTesting

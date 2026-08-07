@@ -43,9 +43,15 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DurationSpec;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.streaming.management.StreamEventJMXNotifier;
 import org.apache.cassandra.streaming.management.StreamStateCompositeData;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.utils.TimeUUID;
 
 /**
@@ -56,6 +62,24 @@ import org.apache.cassandra.utils.TimeUUID;
 public class StreamManager implements StreamManagerMBean
 {
     private static final Logger logger = LoggerFactory.getLogger(StreamManager.class);
+
+    private final ChangeListener.Async tcmListener = new ChangeListener.Async()
+    {
+        @Override
+        public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
+        {
+            // Much the commonest case: no epoch touched the exclusion map.
+            if (next.rangeExclusions == prev.rangeExclusions)
+                return;
+
+            for (RangeExclusions.NewlyExcluded excluded : RangeExclusions.newlyExcluded(prev.rangeExclusions, next.rangeExclusions))
+            {
+                InetAddressAndPort endpoint = next.directory.endpoint(excluded.node);
+                if (endpoint != null)
+                    abortSessionsSourcedFrom(endpoint, excluded.keyspace, excluded.ranges);
+            }
+        }
+    };
 
     public static final StreamManager instance = new StreamManager();
 
@@ -287,11 +311,13 @@ public class StreamManager implements StreamManagerMBean
     public void start()
     {
         addListener(listener);
+        ClusterMetadataService.instance().log().addListener(tcmListener);
     }
 
     public void stop()
     {
         removeListener(listener);
+        ClusterMetadataService.instance().log().removeListener(tcmListener);
     }
 
     public Collection<StreamingState> getStreamingStates()
@@ -356,6 +382,25 @@ public class StreamManager implements StreamManagerMBean
     public void setStreamingSlowEventsLogTimeout(String value)
     {
         DatabaseDescriptor.setStreamingSlowEventsLogTimeout(value);
+    }
+
+    private int abortSessionsSourcedFrom(InetAddressAndPort node, String keyspace, Collection<Range<Token>> ranges)
+    {
+        int aborted = 0;
+        for (StreamResultFuture result : Iterables.concat(initiatorStreams.values(), followerStreams.values()))
+        {
+            for (StreamSession session : result.getCoordinator().getAllStreamSessions())
+            {
+                if (!session.sourcedFrom(node, keyspace, ranges))
+                    continue;
+
+                logger.warn("[Stream #{}] Aborting session with {}: {} is excluded for ranges {} of {}, so its data is " +
+                            "no longer authoritative", session.planId(), session.peer, node, ranges, keyspace);
+                session.abort();
+                aborted++;
+            }
+        }
+        return aborted;
     }
 
     public void registerInitiator(final StreamResultFuture result)

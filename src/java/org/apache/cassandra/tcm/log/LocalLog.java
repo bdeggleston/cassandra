@@ -604,7 +604,11 @@ public abstract class LocalLog implements Closeable
 
     public void removeListener(ChangeListener listener)
     {
-        this.changeListeners.remove(listener);
+        // Match addListener, which routes Async listeners to asyncChangeListeners.
+        if (listener instanceof ChangeListener.Async)
+            this.asyncChangeListeners.remove(listener);
+        else
+            this.changeListeners.remove(listener);
     }
 
     public void notifyListeners(ClusterMetadata prev)

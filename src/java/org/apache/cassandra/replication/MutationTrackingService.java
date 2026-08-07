@@ -241,6 +241,8 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
 
         logger.info("Starting mutation tracking service. Previous host log id: {}", prevHostLogId);
 
+        TransferTrackingService.instance().start();
+
         onNewClusterMetadata(metadata);
 
         if (!keyspaceShards.isEmpty())
@@ -330,6 +332,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
     private void shutdownBlocking() throws InterruptedException
     {
         ClusterMetadataService.instance().log().removeListener(tcmListener);
+        TransferTrackingService.instance().stop();
         activeReconciler.shutdownBlocking();
         executor.shutdown();
         if (!executor.awaitTermination(1, TimeUnit.MINUTES))

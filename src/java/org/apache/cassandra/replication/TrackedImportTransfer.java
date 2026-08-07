@@ -93,7 +93,13 @@ public class TrackedImportTransfer extends CoordinatedTransfer
     @VisibleForTesting
     TrackedImportTransfer(Range<Token> range, MutationId id)
     {
-        super(id, null, 0L, range);
+        this(null, range, id);
+    }
+
+    @VisibleForTesting
+    TrackedImportTransfer(String keyspace, Range<Token> range, MutationId id)
+    {
+        super(id, keyspace, 0L, range);
         this.sstables = Collections.emptyList();
         this.positionForSSTables = Collections.emptyMap();
         this.cl = null;

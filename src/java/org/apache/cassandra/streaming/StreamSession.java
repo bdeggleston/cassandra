@@ -65,8 +65,11 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.StreamingMetrics;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.replication.ShortMutationId;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.async.StreamingMultiplexedChannel;
@@ -81,6 +84,8 @@ import org.apache.cassandra.streaming.messages.SessionFailedMessage;
 import org.apache.cassandra.streaming.messages.StreamInitMessage;
 import org.apache.cassandra.streaming.messages.StreamMessage;
 import org.apache.cassandra.streaming.messages.StreamMessageHeader;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
@@ -927,7 +932,8 @@ public class StreamSession
                                                 reqs.forEach(req ->
                                                              {
                                                                  RangesAtEndpoint allRangesAtEndpoint = RangesAtEndpoint.concat(req.full, req.transientReplicas);
-                                                                 if (ownedRanges.validateRangeRequest(allRangesAtEndpoint.ranges(), "Stream #" + planId(), "stream request", peer))
+                                                                 if (ownedRanges.validateRangeRequest(allRangesAtEndpoint.ranges(), "Stream #" + planId(), "stream request", peer)
+                                                                     && !isExcluded(getBroadcastAddressAndPort(), ks, allRangesAtEndpoint.ranges()))
                                                                      addTransferRanges(req.keyspace, allRangesAtEndpoint, req.columnFamilies, true); // always flush on stream request
                                                                  else
                                                                      rejectedRequests.add(req);
@@ -936,6 +942,33 @@ public class StreamSession
 
         if (!rejectedRequests.isEmpty())
             throw new StreamRequestOutOfTokenRangeException(rejectedRequests);
+    }
+
+    private boolean isExcluded(InetAddressAndPort node, String keyspace, Collection<Range<Token>> ranges)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        if (!excludedForAny(metadata, node, keyspace, ranges))
+            return false;
+
+        metadata = ClusterMetadataService.instance().processor().fetchLogAndWait();
+        if (!excludedForAny(metadata, node, keyspace, ranges))
+            return false;
+
+        logger.warn("[Stream #{}] {} is excluded for ranges {} of {} as of epoch {}, so its data is not authoritative",
+                    planId(), node, ranges, keyspace, metadata.epoch);
+        return true;
+    }
+
+    private static boolean excludedForAny(ClusterMetadata metadata, InetAddressAndPort node, String keyspace, Collection<Range<Token>> ranges)
+    {
+        if (!RangeExclusions.hasExclusions(metadata, keyspace))
+            return false;
+        for (Range<Token> range : ranges)
+        {
+            if (RangeExclusions.isExcluded(metadata, keyspace, range, node))
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -1318,6 +1351,11 @@ public class StreamSession
     public synchronized void prepareReceiving(StreamSummary summary)
     {
         failIfFinished();
+        // Covers stream pushes, which omit StreamRequest; see processStreamRequests().
+        TableMetadata table = Schema.instance.getTableMetadata(summary.tableId);
+        if (table != null && !summary.ranges.isEmpty() && isExcluded(peer, table.keyspace, summary.ranges))
+            throw new RuntimeException(String.format("[Stream #%s] Refusing to receive ranges %s of %s from %s, which is excluded for them",
+                                                     planId(), summary.ranges, table.keyspace, peer));
         if (summary.files > 0)
             receivers.put(summary.tableId, new StreamReceiveTask(this, summary.tableId, summary.ranges, summary.files, summary.totalSize));
     }
@@ -1439,6 +1477,32 @@ public class StreamSession
         return sb.toString();
     }
 
+    public synchronized boolean sourcedFrom(InetAddressAndPort node, String keyspace, Collection<Range<Token>> ranges)
+    {
+        if (node.equals(peer) && anyTaskCovers(receivers.values(), keyspace, ranges))
+            return true;
+        return node.equals(getBroadcastAddressAndPort()) && anyTaskCovers(transfers.values(), keyspace, ranges);
+    }
+
+    private static boolean anyTaskCovers(Collection<? extends StreamTask> tasks, String keyspace, Collection<Range<Token>> ranges)
+    {
+        for (StreamTask task : tasks)
+        {
+            TableMetadata table = Schema.instance.getTableMetadata(task.tableId);
+            if (table == null || !table.keyspace.equals(keyspace))
+                continue;
+            for (Range<Token> streamed : task.getSummary().ranges)
+            {
+                for (Range<Token> excluded : ranges)
+                {
+                    if (streamed.intersects(excluded))
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public synchronized void abort()
     {
         if (state.isFinalState())
@@ -1459,6 +1523,29 @@ public class StreamSession
         catch (Exception e)
         {
             logger.error("[Stream #{}] Error aborting stream session with peer {}", planId(), peer);
+        }
+    }
+
+    public synchronized void fail(String reason)
+    {
+        if (state.isFinalState())
+        {
+            logger.debug("[Stream #{}] Stream session with peer {} is already in a final state on fail.", planId(), peer);
+            return;
+        }
+
+        logger.warn("[Stream #{}] Failing stream session with peer {}: {}", planId(), peer, reason);
+
+        if (channel.connected())
+            sendControlMessage(new SessionFailedMessage());
+
+        try
+        {
+            closeSession(State.FAILED, reason);
+        }
+        catch (Exception e)
+        {
+            logger.error("[Stream #{}] Error failing stream session with peer {}", planId(), peer, e);
         }
     }
 

@@ -143,6 +143,17 @@ public abstract class CoordinatedTransfer
         return true;
     }
 
+    boolean hasStartedCommit()
+    {
+        for (SingleTransferResult result : streamResults.values())
+        {
+            if (result.state == SingleTransferResult.State.COMMITTING
+                || result.state == SingleTransferResult.State.COMMITTED)
+                return true;
+        }
+        return false;
+    }
+
     protected abstract ActivationRequest createActivation(Pair<InetAddressAndPort, InetAddressAndPort> pair, ActivationRequest.Phase phase);
 
     final void activate(InetAddressAndPort peer)

@@ -229,6 +229,7 @@ public class ActivationRequest
             TransferTrackingService.instance().executor.submit(() -> {
                 try
                 {
+                    refuseIfCoordinatorExcluded(msg);
                     msg.payload.apply();
                     MessagingService.instance().respond(new ActivationResponse(msg.payload.pair), msg);
                 }
@@ -238,6 +239,15 @@ public class ActivationRequest
                     MessagingService.instance().respondWithFailure(RequestFailureReason.forException(t), msg);
                 }
             });
+        }
+
+        private static void refuseIfCoordinatorExcluded(Message<ActivationRequest> msg)
+        {
+            ActivationRequest request = msg.payload;
+            RangeExclusions.checkNotExcluded(msg,
+                                             m -> RangeExclusions.isExcluded(m, request.keyspace, request.range, request.coordinatorId),
+                                             m -> String.format("Refusing activation of %s: its coordinator %s is excluded for range %s of keyspace %s",
+                                                                request.transferId, request.coordinatorId, request.range, request.keyspace));
         }
     }
 

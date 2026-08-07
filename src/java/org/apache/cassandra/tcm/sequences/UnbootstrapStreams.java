@@ -40,7 +40,9 @@ import org.apache.cassandra.locator.RangesByEndpoint;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.SystemStrategy;
 import org.apache.cassandra.replication.MutationTrackingService;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.replication.SealingCoordinator;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
@@ -116,6 +118,8 @@ public class UnbootstrapStreams implements LeaveStreams
 
     private static void unbootstrap(Keyspaces keyspaces, MovementMap movements, Epoch startLeaveEpoch, NodeId leaving) throws ExecutionException, InterruptedException
     {
+        refuseIfExcluded(keyspaces, movements);
+
         Supplier<Future<StreamState>> startStreaming = prepareUnbootstrapStreaming(keyspaces, movements);
 
         StorageService.instance.repairPaxosForTopologyChange("decommission");
@@ -142,6 +146,25 @@ public class UnbootstrapStreams implements LeaveStreams
         hintsSuccess.get();
 
         logger.debug("stream acks all received.");
+    }
+
+    private static void refuseIfExcluded(Keyspaces keyspaces, MovementMap movements) throws ExecutionException
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        for (KeyspaceMetadata ksm : keyspaces)
+        {
+            for (Replica local : movements.get(ksm.params.replication).keySet())
+            {
+                if (local != null && RangeExclusions.isExcluded(metadata, ksm.name, local.range()))
+                    throw new ExecutionException(new IllegalStateException(
+                        String.format("Cannot decommission: this node is excluded for range %s of keyspace %s, so its data " +
+                                      "for that range is not authoritative and must not be streamed to the replicas gaining " +
+                                      "it. Either complete recovery for that range and retry, or stop this node and remove it " +
+                                      "with `nodetool removenode`, which has the gaining replicas source from the remaining " +
+                                      "replicas instead. Note removenode refuses a node that is still alive.",
+                                      local.range(), ksm.name)));
+            }
+        }
     }
 
     private static Supplier<Future<StreamState>> prepareUnbootstrapStreaming(Keyspaces keyspaces,

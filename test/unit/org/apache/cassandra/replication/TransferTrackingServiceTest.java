@@ -19,6 +19,9 @@ package org.apache.cassandra.replication;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.assertj.core.api.Assertions;
 import org.junit.Before;
@@ -26,6 +29,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
@@ -35,12 +39,19 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.repair.RepairJob;
+import org.apache.cassandra.repair.SyncNodePair;
+import org.apache.cassandra.repair.SyncStat;
+import org.apache.cassandra.repair.SyncTask;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.TimeUUID;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import static org.apache.cassandra.replication.CoordinatedTransfer.SingleTransferResult.State.COMMITTED;
 import static org.apache.cassandra.replication.CoordinatedTransfer.SingleTransferResult.State.COMMITTING;
@@ -54,6 +65,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class TransferTrackingServiceTest
 {
@@ -87,6 +99,11 @@ public class TransferTrackingServiceTest
             ? new MutationId(transferId.logId(), transferId.offset(), (int) System.currentTimeMillis())
             : null;
         return new TrackedImportTransfer(range, mutationId);
+    }
+
+    private TrackedImportTransfer coordinatedTransfer(String keyspace, ShortMutationId transferId, Range<Token> range)
+    {
+        return new TrackedImportTransfer(keyspace, range, new MutationId(transferId.logId(), transferId.offset(), 0));
     }
 
     private PendingLocalTransfer pendingTransfer(TimeUUID planId, ShortMutationId transferId)
@@ -142,6 +159,122 @@ public class TransferTrackingServiceTest
     private static Token tk(long token)
     {
         return new Murmur3Partitioner.LongToken(token);
+    }
+
+    @Test
+    public void testExclusionPurgesOnlyIntersectingCoordinatedTransfers()
+    {
+        ShortMutationId intersecting = new ShortMutationId(1, 100);
+        ShortMutationId disjoint = new ShortMutationId(1, 101);
+        ShortMutationId otherKeyspace = new ShortMutationId(1, 102);
+        transferTrackingService.save(coordinatedTransfer("ks", intersecting, new Range<>(tk(0), tk(1000))));
+        transferTrackingService.save(coordinatedTransfer("ks", disjoint, new Range<>(tk(2000), tk(3000))));
+        transferTrackingService.save(coordinatedTransfer("other_ks", otherKeyspace, new Range<>(tk(0), tk(1000))));
+
+        int purged = transferTrackingService.purgeCoordinatedOver("ks", List.of(new Range<>(tk(500), tk(600))));
+
+        assertThat(purged).isEqualTo(1);
+        assertThat(transferTrackingService.getActivatedTransfer(intersecting)).isNull();
+        assertThat(transferTrackingService.getActivatedTransfer(disjoint)).isNotNull();
+        assertThat(transferTrackingService.getActivatedTransfer(otherKeyspace)).isNotNull();
+    }
+
+    @Test
+    public void testExclusionNotifiesPeersOfTransferFailure()
+    {
+        NotifyingTransfer transfer = new NotifyingTransfer("ks", transferId, new Range<>(tk(0), tk(1000)));
+        transferTrackingService.save(transfer);
+
+        int purged = transferTrackingService.purgeCoordinatedOver("ks", List.of(new Range<>(tk(500), tk(600))));
+
+        assertThat(purged).isEqualTo(1);
+        assertThat(transfer.notified.get()).describedAs("peers must be notified of transfer failure").isTrue();
+    }
+
+    @Test
+    public void testExclusionPreservesTransfersThatStartedCommit()
+    {
+        ShortMutationId committingId = new ShortMutationId(1, 200);
+        ShortMutationId committedId = new ShortMutationId(1, 201);
+        ShortMutationId preparingId = new ShortMutationId(1, 202);
+        Range<Token> range = new Range<>(tk(0), tk(1000));
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        InetAddressAndPort peer = InetAddressAndPort.getByNameUnchecked("127.0.0.2");
+
+        NotifyingTransfer committing = new NotifyingTransfer("ks", committingId, range);
+        committing.streamResults.put(Pair.create(self, self), new CoordinatedTransfer.SingleTransferResult(COMMITTING, planId));
+        committing.streamResults.put(Pair.create(peer, self), new CoordinatedTransfer.SingleTransferResult(PREPARING, planId));
+
+        NotifyingTransfer committed = new NotifyingTransfer("ks", committedId, range);
+        committed.streamResults.put(Pair.create(self, self), new CoordinatedTransfer.SingleTransferResult(COMMITTED, planId));
+        committed.streamResults.put(Pair.create(peer, self), new CoordinatedTransfer.SingleTransferResult(STREAM_COMPLETE, planId));
+
+        NotifyingTransfer preparing = new NotifyingTransfer("ks", preparingId, range);
+        preparing.streamResults.put(Pair.create(self, self), new CoordinatedTransfer.SingleTransferResult(PREPARING, planId));
+        preparing.streamResults.put(Pair.create(peer, self), new CoordinatedTransfer.SingleTransferResult(STREAM_COMPLETE, planId));
+
+        transferTrackingService.save(committing);
+        transferTrackingService.save(committed);
+        transferTrackingService.save(preparing);
+
+        int purged = transferTrackingService.purgeCoordinatedOver("ks", List.of(new Range<>(tk(500), tk(600))));
+
+        assertThat(purged).isEqualTo(1);
+        assertThat(transferTrackingService.getActivatedTransfer(committingId)).isSameAs(committing);
+        assertThat(committing.notified.get()).isFalse();
+        assertThat(transferTrackingService.getActivatedTransfer(committedId)).isSameAs(committed);
+        assertThat(committed.notified.get()).isFalse();
+        assertThat(transferTrackingService.getActivatedTransfer(preparingId)).isNull();
+        assertThat(preparing.notified.get()).isTrue();
+    }
+
+    @Test
+    public void testRepairSyncSuccessWithPurgedTransferCompletes()
+    {
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        SyncStat stat = new SyncStat(new SyncNodePair(self, self), Collections.emptyList())
+                        .withSummaries(Collections.emptyList(), planId, transferId);
+
+        Future<List<SyncStat>> activation =
+            transferTrackingService.onRepairSyncCompletion(null, ImmediateFuture.success(List.of(stat)), ImmediateExecutor.INSTANCE);
+
+        assertThat(activation.isDone()).describedAs("activation future must complete").isTrue();
+        assertThat(activation.isSuccess()).describedAs("activation must fail cleanly").isFalse();
+    }
+
+    @Test
+    public void testRepairSyncFailureWithPurgedTransferCompletes()
+    {
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        SyncTask task = mock(SyncTask.class);
+        when(task.getTransferId()).thenReturn(transferId);
+        when(task.getPlanId()).thenReturn(planId);
+        when(task.nodePair()).thenReturn(new SyncNodePair(self, self));
+        RepairJob job = mock(RepairJob.class);
+        when(job.getSyncTasks()).thenReturn(List.of(task));
+
+        Future<List<SyncStat>> activation =
+            transferTrackingService.onRepairSyncCompletion(job, ImmediateFuture.failure(new RuntimeException("sync failed")), ImmediateExecutor.INSTANCE);
+
+        assertThat(activation.isDone()).describedAs("activation future must complete").isTrue();
+        assertThat(activation.isSuccess()).describedAs("sync failure must be propagated").isFalse();
+    }
+
+    private static class NotifyingTransfer extends TrackedImportTransfer
+    {
+        final AtomicBoolean notified = new AtomicBoolean();
+
+        NotifyingTransfer(String keyspace, ShortMutationId id, Range<Token> range)
+        {
+            super(keyspace, range, new MutationId(id.logId(), id.offset(), 0));
+        }
+
+        @Override
+        protected void notifyFailure() throws ExecutionException, InterruptedException
+        {
+            notified.set(true);
+            super.notifyFailure();
+        }
     }
 
     @Test

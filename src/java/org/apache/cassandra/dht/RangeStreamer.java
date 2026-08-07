@@ -60,6 +60,7 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaCollection;
 import org.apache.cassandra.locator.ReplicaCollection.Builder.Conflict;
 import org.apache.cassandra.locator.Replicas;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
@@ -295,6 +296,30 @@ public class RangeStreamer
         }
     }
 
+    public static class RangeExclusionSourceFilter implements SourceFilter
+    {
+        private final ClusterMetadata metadata;
+        private final String keyspace;
+
+        public RangeExclusionSourceFilter(ClusterMetadata metadata, String keyspace)
+        {
+            this.metadata = metadata;
+            this.keyspace = keyspace;
+        }
+
+        @Override
+        public boolean apply(Replica replica)
+        {
+            return !RangeExclusions.isExcluded(metadata, keyspace, replica.range(), replica.endpoint());
+        }
+
+        @Override
+        public String message(Replica replica)
+        {
+            return "Filtered " + replica + " out because it is excluded for that range of " + keyspace;
+        }
+    }
+
     public RangeStreamer(ClusterMetadata metadata,
                          StreamOperation streamOperation,
                          boolean useStrictConsistency,
@@ -377,12 +402,20 @@ public class RangeStreamer
         }
 
         boolean useStrictSource = useStrictSourcesForRanges(keyspace.getMetadata().params.replication, strat);
+
+        List<SourceFilter> filters = sourceFilters;
+        if (RangeExclusions.hasExclusions(metadata, keyspaceName))
+        {
+            filters = new ArrayList<>(sourceFilters);
+            filters.add(new RangeExclusionSourceFilter(metadata, keyspaceName));
+        }
+
         EndpointsByReplica fetchMap = calculateRangesToFetchWithPreferredEndpoints(proximity::sortedByProximity,
                                                                                    keyspace.getReplicationStrategy(),
                                                                                    useStrictConsistency,
                                                                                    metadata,
                                                                                    keyspace.getName(),
-                                                                                   sourceFilters,
+                                                                                   filters,
                                                                                    movements,
                                                                                    strictMovements);
 
@@ -402,7 +435,7 @@ public class RangeStreamer
         }
         else
         {
-            workMap = getOptimizedWorkMap(fetchMap, sourceFilters, keyspaceName, metadata.locator);
+            workMap = getOptimizedWorkMap(fetchMap, filters, keyspaceName, metadata.locator);
         }
 
         if (toFetch.put(keyspaceName, workMap) != null)
@@ -580,7 +613,8 @@ public class RangeStreamer
                  {
                      if (useStrictConsistency)
                          logger.warn("A node required to move the data consistently is down");
-                     throw new IllegalStateException("Unable to find sufficient sources for streaming range " + toFetch + " in keyspace " + keyspace);
+                     throw new IllegalStateException("Unable to find sufficient sources for streaming range " + toFetch + " in keyspace " + keyspace + ". " +
+                                                     buildErrorMessage(sourceFilters, movements.get(params).get(toFetch)));
                  }
              }
          }

@@ -19,6 +19,7 @@
 package org.apache.cassandra.replication;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -93,6 +94,57 @@ public class RangeExclusionsTest
     private static RangeExclusions excluding(NodeId node, String keyspace, Range<Token>... ranges)
     {
         return RangeExclusions.EMPTY.with(E1, node, keyspace, Arrays.asList(ranges));
+    }
+
+    @Test
+    public void newlyExcludedReportsAdditions()
+    {
+        List<RangeExclusions.NewlyExcluded> added =
+            RangeExclusions.newlyExcluded(RangeExclusions.EMPTY, excluding(N1, KS, range(10, 20)));
+
+        assertEquals(1, added.size());
+        assertEquals(N1, added.get(0).node);
+        assertEquals(KS, added.get(0).keyspace);
+        assertEquals(Arrays.asList(range(10, 20)), new ArrayList<>(added.get(0).ranges));
+    }
+
+    @Test
+    public void newlyExcludedReportsNothingWhenUnchanged()
+    {
+        RangeExclusions exclusions = excluding(N1, KS, range(10, 20));
+        assertTrue(RangeExclusions.newlyExcluded(exclusions, exclusions).isEmpty());
+    }
+
+    @Test
+    public void newlyExcludedReportsOnlyTheAddedPortion()
+    {
+        RangeExclusions prev = excluding(N1, KS, range(10, 20));
+        RangeExclusions next = prev.with(E2, N1, KS, Arrays.asList(range(30, 40)));
+
+        List<RangeExclusions.NewlyExcluded> added = RangeExclusions.newlyExcluded(prev, next);
+        assertEquals(1, added.size());
+        assertEquals(Arrays.asList(range(30, 40)), new ArrayList<>(added.get(0).ranges));
+    }
+
+    @Test
+    public void newlyExcludedReportsNothingForClears()
+    {
+        RangeExclusions prev = excluding(N1, KS, range(10, 20));
+        RangeExclusions next = prev.without(E2, N1, KS, Arrays.asList(range(10, 20)));
+        assertTrue(RangeExclusions.newlyExcluded(prev, next).isEmpty());
+    }
+
+    @Test
+    public void newlyExcludedIsScopedPerNodeAndKeyspace()
+    {
+        RangeExclusions prev = excluding(N1, KS, range(10, 20));
+        RangeExclusions next = prev.with(E2, N2, KS, Arrays.asList(range(10, 20)))
+                                   .with(E2, N1, OTHER_KS, Arrays.asList(range(50, 60)));
+
+        List<RangeExclusions.NewlyExcluded> added = RangeExclusions.newlyExcluded(prev, next);
+        assertEquals(2, added.size());
+        for (RangeExclusions.NewlyExcluded entry : added)
+            assertFalse(entry.node.equals(N1) && entry.keyspace.equals(KS));
     }
 
     @Test

@@ -21,6 +21,7 @@ package org.apache.cassandra.replication;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -97,6 +98,45 @@ public class RangeExclusions implements MetadataValue<RangeExclusions>
         return ksm != null && ksm.replicationStrategy.usesMutationTracking();
     }
 
+    public static class NewlyExcluded
+    {
+        public final NodeId node;
+        public final String keyspace;
+        public final NormalizedRanges<Token> ranges;
+
+        private NewlyExcluded(NodeId node, String keyspace, NormalizedRanges<Token> ranges)
+        {
+            this.node = node;
+            this.keyspace = keyspace;
+            this.ranges = ranges;
+        }
+
+        @Override
+        public String toString()
+        {
+            return node + " " + keyspace + " " + ranges;
+        }
+    }
+
+    public static List<NewlyExcluded> newlyExcluded(RangeExclusions prev, RangeExclusions next)
+    {
+        if (next.equals(prev))
+            return Collections.emptyList();
+
+        List<NewlyExcluded> added = new ArrayList<>();
+        for (NodeId node : next.excludedNodes())
+        {
+            for (String keyspace : next.forNode(node).keyspaces())
+            {
+                NormalizedRanges<Token> newRanges = next.excludedRanges(node, keyspace)
+                                                       .subtract(prev.excludedRanges(node, keyspace));
+                if (!newRanges.isEmpty())
+                    added.add(new NewlyExcluded(node, keyspace, newRanges));
+            }
+        }
+        return added;
+    }
+
     public static boolean isExcluded(ClusterMetadata metadata, String keyspace, Token token, NodeId nodeId)
     {
         return hasExclusions(metadata, keyspace) && metadata.rangeExclusions.isExcluded(nodeId, keyspace, token);
@@ -110,6 +150,21 @@ public class RangeExclusions implements MetadataValue<RangeExclusions>
     public static boolean isExcluded(ClusterMetadata metadata, String keyspace, Token token)
     {
         return isExcluded(metadata, keyspace, token, metadata.myNodeId());
+    }
+
+    public static boolean isExcluded(ClusterMetadata metadata, String keyspace, Range<Token> range, NodeId nodeId)
+    {
+        return hasExclusions(metadata, keyspace) && metadata.rangeExclusions.isExcluded(nodeId, keyspace, range);
+    }
+
+    public static boolean isExcluded(ClusterMetadata metadata, String keyspace, Range<Token> range, InetAddressAndPort endpoint)
+    {
+        return isExcluded(metadata, keyspace, range, metadata.directory.peerId(endpoint));
+    }
+
+    public static boolean isExcluded(ClusterMetadata metadata, String keyspace, Range<Token> range)
+    {
+        return isExcluded(metadata, keyspace, range, metadata.myNodeId());
     }
 
     public static boolean isExcluded(ClusterMetadata metadata, String keyspace, AbstractBounds<PartitionPosition> range, NodeId nodeId)

@@ -19,6 +19,8 @@
 package org.apache.cassandra.streaming;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
 import javax.annotation.Nullable;
 
@@ -35,6 +37,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.tcm.ClusterMetadata;
 
@@ -49,6 +52,7 @@ public class DataMovementVerbHandler implements IVerbHandler<DataMovement>
         MessagingService.instance().respond(NoPayload.noPayload, message); // let coordinator know we received the message
         StreamPlan streamPlan = new StreamPlan(StreamOperation.fromString(message.payload.streamOperation));
         ClusterMetadata metadata = ClusterMetadata.current();
+        List<Replica> unsourced = new ArrayList<>();
         Schema.instance.getNonLocalStrategyKeyspaces().stream().forEach((ksm) -> {
             if (metadata.placements.get(ksm.params.replication).writes.byEndpoint().keySet().size() <= 1)
                 return;
@@ -59,7 +63,8 @@ public class DataMovementVerbHandler implements IVerbHandler<DataMovement>
                 boolean fullAdded = false;
                 for (Replica remote : DatabaseDescriptor.getNodeProximity()
                                                         .sortedByProximity(local.endpoint(), endpoints)
-                                                        .filter(ep -> FailureDetector.instance.isAlive(ep.endpoint())))
+                                                        .filter(ep -> FailureDetector.instance.isAlive(ep.endpoint()))
+                                                        .filter(ep -> !RangeExclusions.isExcluded(metadata, ksm.name, local.range(), ep.endpoint())))
                 {
                     assert !remote.isSelf();
                     if (remote.isFull() && !fullAdded)
@@ -76,16 +81,18 @@ public class DataMovementVerbHandler implements IVerbHandler<DataMovement>
                     if (fullAdded && transientAdded)
                         break;
                 }
-                if (!fullAdded)
-                {
-                    if (local.isFull() || !transientAdded)
-                    {
-                        logger.error("Found no sources to stream from for {}", local);
-                        send(false, message.from(), message.payload.streamOperation, message.payload.operationId);
-                    }
-                }
+                if (!fullAdded && (local.isFull() || !transientAdded))
+                    unsourced.add(local);
             });
         });
+
+        if (!unsourced.isEmpty())
+        {
+            logger.error("Found no sources to stream from for {}; aborting data movement {}",
+                         unsourced, message.payload.operationId);
+            send(false, message.from(), message.payload.streamOperation, message.payload.operationId);
+            return;
+        }
 
         streamPlan.execute().addEventListener(new StreamEventHandler()
         {
