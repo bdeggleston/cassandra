@@ -21,10 +21,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.replication.ForwardedWrite;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.Dispatcher;
@@ -51,6 +53,8 @@ public class CounterMutationVerbHandler extends AbstractMutationVerbHandler<Coun
         final CounterMutation cm = message.payload;
         logger.trace("Applying forwarded {}", cm);
 
+        checkNotExcluded(message, respondToAddress);
+
         Keyspace keyspace = Keyspace.open(cm.getKeyspaceName());
 
         if (keyspace.getMetadata().useMutationTracking())
@@ -72,5 +76,19 @@ public class CounterMutationVerbHandler extends AbstractMutationVerbHandler<Coun
                                                   localDataCenter,
                                                   handler -> MessagingService.instance().send(message.emptyResponse(), respondToAddress),
                                                   Dispatcher.RequestTime.forImmediateExecution());
+    }
+
+    private static void checkNotExcluded(Message<CounterMutation> message, InetAddressAndPort respondToAddress)
+    {
+        CounterMutation cm = message.payload;
+        String keyspace = cm.getKeyspaceName();
+        Token token = cm.key().getToken();
+        RangeExclusions.checkNotExcluded(ClusterMetadata.current(),
+                                         message,
+                                         respondToAddress,
+                                         m -> RangeExclusions.isExcluded(m, keyspace, token),
+                                         m -> String.format("Cannot apply forwarded counter mutation for %s token %s: " +
+                                                            "this node is excluded for that range as of epoch %s",
+                                                            keyspace, token, m.epoch));
     }
 }

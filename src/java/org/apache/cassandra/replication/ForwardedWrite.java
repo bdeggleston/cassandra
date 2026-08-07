@@ -338,18 +338,17 @@ public class ForwardedWrite
         }
     }
 
-    public static AbstractWriteResponseHandler<Object> forwardMutation(Mutation mutation, ReplicaPlan.ForWrite plan, AbstractReplicationStrategy strategy, Dispatcher.RequestTime requestTime)
+    public static AbstractWriteResponseHandler<Object> forwardMutation(ClusterMetadata cm, Mutation mutation, ReplicaPlan.ForWrite plan, AbstractReplicationStrategy strategy, Dispatcher.RequestTime requestTime)
     {
-        return forwardMutationInternal(mutation, plan, strategy, requestTime, null);
+        return forwardMutationInternal(cm, mutation, plan, strategy, requestTime, null);
     }
 
     private static AbstractWriteResponseHandler<Object> forwardMutationInternal(
-        Mutation mutation, ReplicaPlan.ForWrite plan, AbstractReplicationStrategy strategy,
+        ClusterMetadata cm, Mutation mutation, ReplicaPlan.ForWrite plan, AbstractReplicationStrategy strategy,
         Dispatcher.RequestTime requestTime, Consumer<AbstractWriteResponseHandler<?>> onComplete)
     {
         // find leader
         NodeProximity proximity = DatabaseDescriptor.getNodeProximity();
-        ClusterMetadata cm = ClusterMetadata.current();
         Token token = mutation.key().getToken();
         Keyspace keyspace = Keyspace.open(mutation.getKeyspaceName());
         EndpointsForToken endpoints = cm.placements.get(keyspace.getMetadata().params.replication).writes.forToken(token).get();
@@ -403,22 +402,22 @@ public class ForwardedWrite
      * Forward a tracked counter mutation to a replica leader for processing.
      * The leader will apply the counter mutation, assign a mutation ID, and replicate to other replicas.
      */
-    public static AbstractWriteResponseHandler<Object> forwardCounterMutation(CounterMutation counterMutation,
+    public static AbstractWriteResponseHandler<Object> forwardCounterMutation(ClusterMetadata cm,
+                                                                              CounterMutation counterMutation,
                                                                               ReplicaPlan.ForWrite plan,
                                                                               AbstractReplicationStrategy strategy,
                                                                               Dispatcher.RequestTime requestTime)
     {
-        return forwardCounterMutationInternal(counterMutation, plan, strategy, requestTime, null);
+        return forwardCounterMutationInternal(cm, counterMutation, plan, strategy, requestTime, null);
     }
 
     private static AbstractWriteResponseHandler<Object> forwardCounterMutationInternal(
-        CounterMutation counterMutation, ReplicaPlan.ForWrite plan,
+        ClusterMetadata cm, CounterMutation counterMutation, ReplicaPlan.ForWrite plan,
         AbstractReplicationStrategy strategy, Dispatcher.RequestTime requestTime,
         Consumer<AbstractWriteResponseHandler<?>> onComplete)
     {
         Preconditions.checkArgument(counterMutation.id().isNone(), "CounterMutation should not have an ID when forwarding");
 
-        ClusterMetadata cm = ClusterMetadata.current();
         String localDataCenter = DatabaseDescriptor.getLocator().local().datacenter;
 
         // Find the leader replica - prefer local DC replicas for counters
@@ -483,25 +482,27 @@ public class ForwardedWrite
      * @param requestTime the request time
      * @return the write response handler
      */
-    public static AbstractWriteResponseHandler<Object> forward(IMutation mutation,
+    public static AbstractWriteResponseHandler<Object> forward(ClusterMetadata cm,
+                                                               IMutation mutation,
                                                                ReplicaPlan.ForWrite plan,
                                                                AbstractReplicationStrategy strategy,
                                                                Dispatcher.RequestTime requestTime)
     {
         if (mutation instanceof CounterMutation)
-            return forwardCounterMutation((CounterMutation) mutation, plan, strategy, requestTime);
+            return forwardCounterMutation(cm, (CounterMutation) mutation, plan, strategy, requestTime);
         else
-            return forwardMutation((Mutation) mutation, plan, strategy, requestTime);
+            return forwardMutation(cm, (Mutation) mutation, plan, strategy, requestTime);
     }
 
     /**
      * Forward a mutation to a replica leader for processing.
      * Dispatches to the appropriate method based on mutation type.
      *
-     * <p>Like {@link #forward(IMutation, ReplicaPlan.ForWrite, AbstractReplicationStrategy, Dispatcher.RequestTime)},
+     * <p>Like {@link #forward(ClusterMetadata, IMutation, ReplicaPlan.ForWrite, AbstractReplicationStrategy, Dispatcher.RequestTime)},
      * but wires a completion callback on the handler before any messages are sent, avoiding races where the handler
      * is signaled before the caller can observe it.
      *
+     * @param cm          the cluster metadata snapshot used to build the write plan
      * @param mutation    the mutation to forward (can be Mutation or CounterMutation)
      * @param plan        the replica plan
      * @param strategy    the replication strategy
@@ -509,16 +510,17 @@ public class ForwardedWrite
      * @param onComplete  callback invoked when the write response handler completes
      * @return the write response handler
      */
-    static AbstractWriteResponseHandler<?> forward(IMutation mutation,
+    static AbstractWriteResponseHandler<?> forward(ClusterMetadata cm,
+                                                   IMutation mutation,
                                                    ReplicaPlan.ForWrite plan,
                                                    AbstractReplicationStrategy strategy,
                                                    Dispatcher.RequestTime requestTime,
                                                    Consumer<AbstractWriteResponseHandler<?>> onComplete)
     {
         if (mutation instanceof CounterMutation)
-            return forwardCounterMutationInternal((CounterMutation) mutation, plan, strategy, requestTime, onComplete);
+            return forwardCounterMutationInternal(cm, (CounterMutation) mutation, plan, strategy, requestTime, onComplete);
         else
-            return forwardMutationInternal((Mutation) mutation, plan, strategy, requestTime, onComplete);
+            return forwardMutationInternal(cm, (Mutation) mutation, plan, strategy, requestTime, onComplete);
     }
 
     /**

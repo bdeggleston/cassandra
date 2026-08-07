@@ -217,11 +217,11 @@ public class TrackedWriteRequest
                                     && localReplica.isTransient()
                                     && mutation instanceof CounterMutation;
 
-        if (localReplica == null || witnessForCounter)
+        if (localReplica == null || witnessForCounter || mustForwardCounter(mutation, cm, keyspaceName, token))
         {
             logger.trace("Remote tracked request {} {}", mutation, plan);
             writeMetrics.remoteRequests.mark();
-            return ForwardedWrite.forward(mutation, plan, rs, requestTime, onComplete);
+            return ForwardedWrite.forward(cm, mutation, plan, rs, requestTime, onComplete);
         }
 
         /*
@@ -462,6 +462,11 @@ public class TrackedWriteRequest
         // Also this is already going to be on the mutation stage and the mutation stage can get backed up so don't we want
         // to start on a stage that is less likley to get backed up?
         Stage.MUTATION.maybeExecuteImmediately(new LocalMutationRunnable(mutation, handler));
+    }
+
+    private static boolean mustForwardCounter(IMutation mutation, ClusterMetadata cm, String keyspace, Token token)
+    {
+        return mutation instanceof CounterMutation && RangeExclusions.isExcluded(cm, keyspace, token);
     }
 
     static void applyCounterMutationLocally(CounterMutation counterMutation,

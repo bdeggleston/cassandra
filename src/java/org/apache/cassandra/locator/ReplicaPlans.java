@@ -245,6 +245,8 @@ public class ReplicaPlans
         // CASSANDRA-17411: filter out endpoints that are not alive
         replicas = replicas.filter(replica -> FailureDetector.instance.isAlive(replica.endpoint()));
 
+        replicas = replicas.filter(replica -> !RangeExclusions.isExcluded(metadata, keyspaceName, key.getToken(), replica.endpoint()));
+
         // TODO have a way to compute the consistency level
         if (replicas.isEmpty())
             throw UnavailableException.create(cl, cl.blockFor(replicationStrategy), 0);

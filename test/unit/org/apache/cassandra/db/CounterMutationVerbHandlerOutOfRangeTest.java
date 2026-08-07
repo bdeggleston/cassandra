@@ -19,10 +19,12 @@
 package org.apache.cassandra.db;
 
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.util.concurrent.ListenableFuture;
 
+import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -36,26 +38,39 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.InvalidRoutingException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.replication.MutationJournal;
+import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.ReplicationType;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.transformations.AlterRangeExclusions;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.MessageDelivery;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.broadcastAddress;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.bytesToken;
+import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.coveringRange;
+import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.exclude;
+import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.fullRing;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.node1;
+import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.notCoveringRange;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.randomInt;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.registerOutgoingMessageSink;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
@@ -66,10 +81,12 @@ import static org.junit.Assert.fail;
 public class CounterMutationVerbHandlerOutOfRangeTest
 {
     private static final String KEYSPACE = "CounterCacheTest";
+    private static final String KEYSPACE_TRACKED = "CounterCacheTrackedTest";
     private static final String TABLE = "Counter1";
 
     private CounterMutationVerbHandler handler;
     private ColumnFamilyStore cfs;
+    private ColumnFamilyStore trackedCfs;
     private long startingTotalMetricCount;
     private long startingKeyspaceMetricCount;
 
@@ -77,9 +94,14 @@ public class CounterMutationVerbHandlerOutOfRangeTest
     public static void init() throws Exception
     {
         ServerTestUtils.prepareServerNoRegister();
+        MutationJournal.start();
+        MutationTrackingService.start();
         SchemaLoader.createKeyspace(KEYSPACE,
                                     KeyspaceParams.simple(1),
                                     SchemaLoader.counterCFMD(KEYSPACE, TABLE));
+        SchemaLoader.createKeyspace(KEYSPACE_TRACKED,
+                                    KeyspaceParams.simple(1, ReplicationType.tracked),
+                                    SchemaLoader.counterCFMD(KEYSPACE_TRACKED, TABLE));
         ServerTestUtils.markCMS();
         StorageService.instance.unsafeSetInitialized();
     }
@@ -97,8 +119,16 @@ public class CounterMutationVerbHandlerOutOfRangeTest
         handler = new CounterMutationVerbHandler();
         cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(TABLE);
         cfs.truncateBlocking();
+        trackedCfs = Keyspace.open(KEYSPACE_TRACKED).getColumnFamilyStore(TABLE);
         startingKeyspaceMetricCount = keyspaceMetricValue();
         startingTotalMetricCount = StorageMetrics.totalOpsForInvalidToken.getCount();
+    }
+
+    @After
+    public void tearDown()
+    {
+        if (trackedCfs != null && ClusterMetadata.current().myNodeState() != NodeState.BOOTSTRAPPING)
+            trackedCfs.truncateBlocking();
     }
 
     @Test
@@ -161,11 +191,60 @@ public class CounterMutationVerbHandlerOutOfRangeTest
         assertEquals(startingKeyspaceMetricCount + 1, keyspaceMetricValue());
     }
 
+    @Test(expected = CoordinatorBehindException.class)
+    public void rejectTrackedMutationForExcludedRange() throws Exception
+    {
+        int key = 30;
+        excludeSelf(coveringRange(trackedCfs.metadata(), key), KEYSPACE_TRACKED);
+        CounterMutation mutation = mutation(trackedCfs, key, randomInt());
+        handler.doVerb(Message.builder(Verb.COUNTER_MUTATION_REQ, mutation).from(node1).withId(randomInt()).build());
+    }
+
+    @Test
+    public void acceptTrackedMutationForRangeNotExcluded() throws Exception
+    {
+        int key = 30;
+        int value = randomInt();
+        excludeSelf(notCoveringRange(trackedCfs.metadata(), key), KEYSPACE_TRACKED);
+        CounterMutation mutation = mutation(trackedCfs, key, value);
+        handler.doVerb(Message.builder(Verb.COUNTER_MUTATION_REQ, mutation).from(node1).withId(randomInt()).build());
+        verifyWrite(trackedCfs, key, value);
+    }
+
+    @Test(expected = InvalidRoutingException.class)
+    public void ownershipIsCheckedBeforeExclusion() throws Exception
+    {
+        excludeSelf(fullRing(trackedCfs.metadata()), KEYSPACE_TRACKED);
+        CounterMutation mutation = mutation(trackedCfs, 200, randomInt());
+        handler.doVerb(Message.builder(Verb.COUNTER_MUTATION_REQ, mutation).from(node1).withId(randomInt()).build());
+    }
+
+    @Test
+    public void untrackedKeyspacesIgnoreExclusions() throws Exception
+    {
+        int key = 30;
+        int value = randomInt();
+        excludeSelf(fullRing(cfs.metadata()), KEYSPACE);
+        CounterMutation mutation = mutation(cfs, key, value);
+        handler.doVerb(Message.builder(Verb.COUNTER_MUTATION_REQ, mutation).from(node1).withId(randomInt()).build());
+        verifyWrite(cfs, key, value);
+    }
+
+    private static void excludeSelf(Range<Token> range, String keyspace)
+    {
+        exclude(ClusterMetadata.current().myNodeId(), keyspace, range);
+    }
+
     private void verifyWrite(int key, int value)
     {
-        ReadCommand read = Util.cmd(cfs, bytes(key)).build();
-        ColumnMetadata col = cfs.metadata().getColumn(bytes("val"));
-        assertEquals((long)value, CounterContext.instance().total(Util.getOnlyRow(read).getCell(col)));
+        verifyWrite(cfs, key, value);
+    }
+
+    private void verifyWrite(ColumnFamilyStore targetCfs, int key, int value)
+    {
+        ReadCommand read = Util.cmd(targetCfs, bytes(key)).build();
+        ColumnMetadata col = targetCfs.metadata().getColumn(bytes("val"));
+        assertEquals((long) value, CounterContext.instance().total(Util.getOnlyRow(read).getCell(col)));
     }
 
 
@@ -181,12 +260,17 @@ public class CounterMutationVerbHandlerOutOfRangeTest
 
     private CounterMutation mutation(int key, int columnValue)
     {
-        TableMetadata cfm = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
-        DecoratedKey dk = cfs.decorateKey(bytes(key));
-        ColumnMetadata col = cfs.metadata().getColumn(bytes("val"));
+        return mutation(cfs, key, columnValue);
+    }
+
+    private CounterMutation mutation(ColumnFamilyStore targetCfs, int key, int columnValue)
+    {
+        TableMetadata cfm = Schema.instance.getTableMetadata(targetCfs.getKeyspaceName(), TABLE);
+        DecoratedKey dk = targetCfs.decorateKey(bytes(key));
+        ColumnMetadata col = targetCfs.metadata().getColumn(bytes("val"));
         ByteBuffer val = CounterContext.instance().createLocal(columnValue);
         Cell counterCell = BufferCell.live(col, FBUtilities.timestampMicros(), val);
-        Row row = BTreeRow.singleCellRow(cfs.metadata().comparator.make("clustering_1"), counterCell);
+        Row row = BTreeRow.singleCellRow(targetCfs.metadata().comparator.make("clustering_1"), counterCell);
         PartitionUpdate update = PartitionUpdate.singleRowUpdate(cfm, dk, row);
         return new CounterMutation(new Mutation(update), ConsistencyLevel.ANY);
     }
