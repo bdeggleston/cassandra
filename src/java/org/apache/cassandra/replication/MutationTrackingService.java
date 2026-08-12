@@ -186,6 +186,10 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
     // at or before lastAppliedShards.lastModified are skipped
     private volatile MutationTrackingShards lastAppliedShards = MutationTrackingShards.EMPTY;
 
+    // Separate from tcmListener because aborting a sync completes futures off the commit path.
+    private final ChangeListener.Async exclusionListener =
+        RangeExclusions.listener((endpoint, keyspace, ranges) -> abortSyncsCovering(endpoint, keyspace, ranges));
+
     // prevents a race between topology changes (shard recreation) and coordinator log creation.
     //
     // coordinator log creation can race with topology updates and be lost if shard recreation discards the old
@@ -235,6 +239,8 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         if (started)
             return;
 
+        // Register before tcmListener to avoid missing an epoch committed during tcmListener registration.
+        register.apply(exclusionListener);
         ClusterMetadata metadata = register.apply(tcmListener);
 
         initHostLogId(metadata);
@@ -332,6 +338,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
     private void shutdownBlocking() throws InterruptedException
     {
         ClusterMetadataService.instance().log().removeListener(tcmListener);
+        ClusterMetadataService.instance().log().removeListener(exclusionListener);
         TransferTrackingService.instance().stop();
         activeReconciler.shutdownBlocking();
         executor.shutdown();
@@ -746,6 +753,26 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             if (coordinators.isEmpty())
                 syncCoordinatorsByKeyspace.remove(coordinator.getKeyspace(), coordinators);
         }
+    }
+
+    private int abortSyncsCovering(InetAddressAndPort node, String keyspace, Collection<Range<Token>> ranges)
+    {
+        Set<MutationTrackingSyncCoordinator> coordinators = syncCoordinatorsByKeyspace.get(keyspace);
+        if (coordinators == null)
+            return 0;
+
+        int aborted = 0;
+        for (MutationTrackingSyncCoordinator coordinator : coordinators)
+        {
+            if (!coordinator.covers(node, keyspace, ranges))
+                continue;
+
+            logger.warn("Aborting mutation tracking sync of {}: {} is excluded for ranges {} of {}, so its offsets are " +
+                        "no longer authoritative", coordinator.getRange(), node, ranges, keyspace);
+            coordinator.onExcluded(node, ranges);
+            aborted++;
+        }
+        return aborted;
     }
 
     public void executeTransfers(String keyspace, Set<SSTableReader> sstables, ConsistencyLevel cl)

@@ -30,6 +30,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
@@ -55,6 +56,7 @@ import org.apache.cassandra.replication.CoordinatorLogId;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.Offsets;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.StorageService;
@@ -298,6 +300,18 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
                             return;
                         }
 
+                        try
+                        {
+                            refuseIfExcluded(message, desc);
+                        }
+                        catch (CoordinatorBehindException e)
+                        {
+                            logger.error("Refusing validation request from {}", message.from(), e);
+                            vState.phase.fail(e);
+                            sendFailureResponse(message);
+                            return;
+                        }
+
                         vState.phase.accept();
                         sendAck(message);
 
@@ -529,6 +543,8 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
 
         try
         {
+            refuseIfExcluded(message, desc);
+
             Map<ShardKey, Map<CoordinatorLogId, Offsets.Immutable>> offsets =
                 MutationTrackingService.instance().collectWitnessedOffsetsForRanges(desc.keyspace, desc.ranges, request.liveHostIds);
 
@@ -538,10 +554,24 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
 
             ctx.messaging().send(message.responseWith(response), message.from());
         }
+        catch (CoordinatorBehindException e)
+        {
+            logger.error("Refusing mutation tracking sync request from {}", message.from(), e);
+            sendFailureResponse(message);
+        }
         catch (Exception e)
         {
             logger.error("Failed to handle mutation tracking sync request {}", desc, e);
             sendFailureResponse(message);
         }
+    }
+
+    private void refuseIfExcluded(Message<RepairMessage> message, RepairJobDesc desc)
+    {
+        RangeExclusions.checkNotExcluded(message,
+                                         m -> RangeExclusions.firstExcluded(m, desc.keyspace, desc.ranges) != null,
+                                         m -> String.format("Refusing repair %s from %s: this node is excluded for range %s of keyspace %s",
+                                                            desc.parentSessionId, message.from(),
+                                                            RangeExclusions.firstExcluded(m, desc.keyspace, desc.ranges), desc.keyspace));
     }
 }

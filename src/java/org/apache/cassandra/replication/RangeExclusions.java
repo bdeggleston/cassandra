@@ -50,6 +50,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataValue;
+import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 
@@ -135,6 +136,72 @@ public class RangeExclusions implements MetadataValue<RangeExclusions>
             }
         }
         return added;
+    }
+
+    public interface NewlyExcludedHandler
+    {
+        void onNewlyExcluded(InetAddressAndPort endpoint, String keyspace, NormalizedRanges<Token> ranges);
+    }
+
+    /**
+     * Returns a metadata listener that reports newly added exclusions to {@code handler}.
+     * Reports additions only so existing exclusions do not abort work started after them (such as recovery).
+     */
+    public static ChangeListener.Async listener(NewlyExcludedHandler handler)
+    {
+        return listener(false, handler);
+    }
+
+    /** Like {@link #listener}, filtered to exclusions on the local node. */
+    public static ChangeListener.Async selfListener(NewlyExcludedHandler handler)
+    {
+        return listener(true, handler);
+    }
+
+    private static ChangeListener.Async listener(boolean selfOnly, NewlyExcludedHandler handler)
+    {
+        return new ChangeListener.Async()
+        {
+            @Override
+            public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
+            {
+                if (next.rangeExclusions == prev.rangeExclusions)
+                    return;
+
+                for (NewlyExcluded excluded : newlyExcluded(prev.rangeExclusions, next.rangeExclusions))
+                {
+                    if (selfOnly && !excluded.node.equals(next.myNodeId()))
+                        continue;
+
+                    InetAddressAndPort endpoint = next.directory.endpoint(excluded.node);
+                    if (endpoint != null)
+                        handler.onNewlyExcluded(endpoint, excluded.keyspace, excluded.ranges);
+                }
+            }
+        };
+    }
+
+    public static Range<Token> firstExcluded(ClusterMetadata metadata, String keyspace, Iterable<Range<Token>> ranges, NodeId nodeId)
+    {
+        if (!hasExclusions(metadata, keyspace))
+            return null;
+
+        for (Range<Token> range : ranges)
+        {
+            if (metadata.rangeExclusions.isExcluded(nodeId, keyspace, range))
+                return range;
+        }
+        return null;
+    }
+
+    public static Range<Token> firstExcluded(ClusterMetadata metadata, String keyspace, Iterable<Range<Token>> ranges, InetAddressAndPort endpoint)
+    {
+        return firstExcluded(metadata, keyspace, ranges, metadata.directory.peerId(endpoint));
+    }
+
+    public static Range<Token> firstExcluded(ClusterMetadata metadata, String keyspace, Iterable<Range<Token>> ranges)
+    {
+        return firstExcluded(metadata, keyspace, ranges, metadata.myNodeId());
     }
 
     public static boolean isExcluded(ClusterMetadata metadata, String keyspace, Token token, NodeId nodeId)

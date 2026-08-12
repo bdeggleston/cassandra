@@ -52,7 +52,6 @@ import org.apache.cassandra.repair.RepairJob;
 import org.apache.cassandra.repair.SyncStat;
 import org.apache.cassandra.repair.SyncTask;
 import org.apache.cassandra.repair.SyncTasks;
-import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.utils.FBUtilities;
@@ -81,21 +80,8 @@ public class TransferTrackingService
     private final Map<ShortMutationId, CoordinatedTransfer> coordinating = new ConcurrentHashMap<>();
     private final Map<TimeUUID, PendingLocalTransfer> local = new ConcurrentHashMap<>();
 
-    private final ChangeListener.Async tcmListener = new ChangeListener.Async()
-    {
-        @Override
-        public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
-        {
-            if (next.rangeExclusions == prev.rangeExclusions)
-                return;
-
-            for (RangeExclusions.NewlyExcluded excluded : RangeExclusions.newlyExcluded(prev.rangeExclusions, next.rangeExclusions))
-            {
-                if (excluded.node.equals(next.myNodeId()))
-                    purgeCoordinatedOver(excluded.keyspace, excluded.ranges);
-            }
-        }
-    };
+    private final ChangeListener.Async tcmListener =
+        RangeExclusions.selfListener((endpoint, keyspace, ranges) -> purgeCoordinatedOver(keyspace, ranges));
 
     final ExecutorPlus executor = executorFactory().pooled("LocalTrackedTransfers", Integer.MAX_VALUE);
 

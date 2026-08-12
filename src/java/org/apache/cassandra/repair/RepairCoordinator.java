@@ -69,6 +69,7 @@ import org.apache.cassandra.repair.messages.RepairMessage;
 import org.apache.cassandra.repair.messages.RepairOption;
 import org.apache.cassandra.repair.state.CoordinatorState;
 import org.apache.cassandra.repair.state.ParticipateState;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
@@ -474,6 +475,7 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
 
     private NeighborsAndRanges getNeighborsAndRanges() throws RepairException
     {
+        ClusterMetadata metadata = ClusterMetadata.current();
         Set<InetAddressAndPort> allNeighbors = new HashSet<>();
         Set<InetAddressAndPort> includeNeighbors = new HashSet<>();
         List<CommonRange> commonRanges = new ArrayList<>();
@@ -482,7 +484,8 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
         //calculation multiple times
         Iterable<Range<Token>> keyspaceLocalRanges = getLocalReplicas.apply(state.keyspace).ranges();
         boolean isMeta = Keyspace.open(state.keyspace).getMetadata().params.replication.isMeta();
-        boolean isCMS = ClusterMetadata.current().isCMSMember(FBUtilities.getBroadcastAddressAndPort());
+        boolean isCMS = metadata.isCMSMember(FBUtilities.getBroadcastAddressAndPort());
+        refuseIfLocallyExcluded(metadata);
         for (Range<Token> range : state.options.getRanges())
         {
             EndpointsForRange allForRange = ctx.repair().getNeighbors(state.keyspace, keyspaceLocalRanges, range);
@@ -533,12 +536,40 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
 
         if (shouldExcludeDeadParticipants)
         {
-            Set<InetAddressAndPort> actualNeighbors = Sets.newHashSet(Iterables.filter(includeNeighbors, ctx.failureDetector()::isAlive));
+            Set<InetAddressAndPort> actualNeighbors = Sets.newHashSet(Iterables.filter(includeNeighbors, endpoint -> isUsableParticipant(metadata, endpoint)));
             shouldExcludeDeadParticipants = !includeNeighbors.equals(actualNeighbors);
-            if (shouldExcludeDeadParticipants) includeNeighbors = actualNeighbors;
+            if (shouldExcludeDeadParticipants)
+            {
+                Sets.difference(includeNeighbors, actualNeighbors)
+                    .forEach(endpoint -> logger.info("{} Removing {} node {} from repair for ranges {} due to -force",
+                                                     state.id, isExcluded(metadata, endpoint) ? "excluded" : "dead", endpoint, state.options.getRanges()));
+                includeNeighbors = actualNeighbors;
+            }
             else logger.info("{} all replicas {} considered up and healthy; clearing force flag for this job", state.id, includeNeighbors);
         }
         return new NeighborsAndRanges(shouldExcludeDeadParticipants, includeNeighbors.containsAll(allNeighbors), includeNeighbors, commonRanges);
+    }
+
+    private boolean isUsableParticipant(ClusterMetadata metadata, InetAddressAndPort endpoint)
+    {
+        return ctx.failureDetector().isAlive(endpoint) && !isExcluded(metadata, endpoint);
+    }
+
+    private boolean isExcluded(ClusterMetadata metadata, InetAddressAndPort endpoint)
+    {
+        return RangeExclusions.firstExcluded(metadata, state.keyspace, state.options.getRanges(), endpoint) != null;
+    }
+
+    /** The coordinator participates in sync tasks, so it must not be excluded for any repaired range. */
+    private void refuseIfLocallyExcluded(ClusterMetadata metadata) throws RepairException
+    {
+        Range<Token> excluded = RangeExclusions.firstExcluded(metadata, state.keyspace, state.options.getRanges());
+        if (excluded != null)
+            throw RepairException.warn(String.format("Cannot coordinate a repair of %s in %s from this node: it is " +
+                                                     "excluded for %s, so its own data for that range is not " +
+                                                     "authoritative. Wait for recovery to clear the exclusion, or " +
+                                                     "run the repair from a node that is not excluded.",
+                                                     state.options.getRanges(), state.keyspace, excluded));
     }
 
     private void maybeStoreParentRepairStart(String[] cfnames)

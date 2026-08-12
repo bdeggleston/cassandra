@@ -103,6 +103,7 @@ import org.apache.cassandra.repair.messages.ValidationResponse;
 import org.apache.cassandra.repair.state.CoordinatorState;
 import org.apache.cassandra.repair.state.ParticipateState;
 import org.apache.cassandra.repair.state.ValidationState;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
@@ -112,7 +113,9 @@ import org.apache.cassandra.service.paxos.cleanup.PaxosCleanup;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.MerkleTrees;
 import org.apache.cassandra.utils.Pair;
@@ -204,6 +207,11 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
      */
     private final ConcurrentMap<TimeUUID, RepairSession> sessions = new ConcurrentHashMap<>();
 
+    private final ChangeListener.Async exclusionListener = RangeExclusions.listener((endpoint, keyspace, ranges) -> {
+        for (RepairSession session : sessions.values())
+            session.onExcluded(endpoint, keyspace, ranges);
+    });
+
     private final ConcurrentMap<TimeUUID, ParentRepairSession> parentRepairSessions = new ConcurrentHashMap<>();
     // map of top level repair id (parent repair id) -> state
     private final Cache<TimeUUID, CoordinatorState> repairs;
@@ -286,6 +294,7 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
         this.irCleanup = ctx.optionalTasks().scheduleAtFixedRate(consistent.local::cleanup, 0,
                                                                  LocalSessions.CLEANUP_INTERVAL,
                                                                  TimeUnit.SECONDS);
+        ClusterMetadataService.instance().log().addListener(exclusionListener);
     }
 
     @VisibleForTesting
@@ -302,6 +311,7 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
         if (irCleanup != null)
             irCleanup.cancel(false);
         consistent.local.stop();
+        ClusterMetadataService.instance().log().removeListener(exclusionListener);
     }
 
     @Override
@@ -737,7 +747,9 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
         register(new ParticipateState(ctx.clock(), ctx.broadcastAddressAndPort(), message));
         for (InetAddressAndPort neighbour : endpoints)
         {
-            if (ctx.failureDetector().isAlive(neighbour))
+            // Excluded replicas cannot participate in repair; under --force they were already filtered out.
+            String unusable = unusableParticipantReason(neighbour, columnFamilyStores.get(0).getKeyspaceName(), options.getRanges());
+            if (unusable == null)
             {
                 sendPrepareWithRetries(parentRepairSession, pending, failedNodes, promise, neighbour, message);
             }
@@ -752,7 +764,7 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
                 else
                 {
                     // bailout early to avoid potentially waiting for a long time.
-                    failRepair(parentRepairSession, "Endpoint not alive: " + neighbour);
+                    failRepair(parentRepairSession, unusable);
                 }
             }
         }
@@ -880,6 +892,19 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
     private void failRepair(TimeUUID parentRepairSession, String errorMsg)
     {
         throw failRepairException(parentRepairSession, errorMsg);
+    }
+
+    private String unusableParticipantReason(InetAddressAndPort neighbour, String keyspace, Collection<Range<Token>> ranges)
+    {
+        if (!ctx.failureDetector().isAlive(neighbour))
+            return "Endpoint not alive: " + neighbour;
+
+        Range<Token> excluded = RangeExclusions.firstExcluded(ClusterMetadata.current(), keyspace, ranges, neighbour);
+        if (excluded != null)
+            return String.format("Endpoint %s is excluded for range %s of keyspace %s, so its data for that range is " +
+                                 "not authoritative. Wait for recovery to clear the exclusion, or re-run with --force " +
+                                 "to repair without it.", neighbour, excluded, keyspace);
+        return null;
     }
 
     private RuntimeException failRepairException(TimeUUID parentRepairSession, String errorMsg)

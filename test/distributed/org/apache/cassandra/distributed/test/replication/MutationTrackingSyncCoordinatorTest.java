@@ -18,7 +18,11 @@
 package org.apache.cassandra.distributed.test.replication;
 
 import java.time.Duration;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.awaitility.Awaitility;
 import org.junit.Test;
@@ -35,6 +39,9 @@ import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.replication.MutationTrackingSyncCoordinator;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.transformations.AlterRangeExclusions;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.junit.Assert.assertEquals;
@@ -86,7 +93,7 @@ public class MutationTrackingSyncCoordinatorTest extends TestBaseImpl
                 Range<Token> range = fullTokenRange();
                 RepairJobDesc desc = new RepairJobDesc(TimeUUID.Generator.nextTimeUUID(),
                                                        TimeUUID.Generator.nextTimeUUID(),
-                                                       KS_NAME, "", java.util.List.of(range));
+                                                       KS_NAME, "", List.of(range));
                 MutationTrackingSyncCoordinator coordinator = new MutationTrackingSyncCoordinator(
                     SharedContext.Global.instance, desc, null, ClusterMetadata.current());
                 coordinator.start();
@@ -142,7 +149,7 @@ public class MutationTrackingSyncCoordinatorTest extends TestBaseImpl
                 Range<Token> range = fullTokenRange();
                 RepairJobDesc desc = new RepairJobDesc(TimeUUID.Generator.nextTimeUUID(),
                                                        TimeUUID.Generator.nextTimeUUID(),
-                                                       KS_NAME + '3', "", java.util.List.of(range));
+                                                       KS_NAME + '3', "", List.of(range));
                 MutationTrackingSyncCoordinator coordinator = new MutationTrackingSyncCoordinator(
                     SharedContext.Global.instance, desc, null, ClusterMetadata.current());
                 coordinator.start();
@@ -228,6 +235,8 @@ public class MutationTrackingSyncCoordinatorTest extends TestBaseImpl
         {
             createTrackedKeyspace(cluster, "4");
 
+            cluster.filters().verbs(Verb.MT_SYNC_REQ.id).drop();
+
             for (int i = 0; i < 100; i++)
             {
                 cluster.coordinator(1).execute(
@@ -243,7 +252,7 @@ public class MutationTrackingSyncCoordinatorTest extends TestBaseImpl
                 Range<Token> range = fullTokenRange();
                 RepairJobDesc desc = new RepairJobDesc(TimeUUID.Generator.nextTimeUUID(),
                                                        TimeUUID.Generator.nextTimeUUID(),
-                                                       KS_NAME + '4', "", java.util.List.of(range));
+                                                       KS_NAME + '4', "", List.of(range));
                 MutationTrackingSyncCoordinator coordinator = new MutationTrackingSyncCoordinator(
                     SharedContext.Global.instance, desc, null, ClusterMetadata.current());
                 coordinator.start();
@@ -273,6 +282,59 @@ public class MutationTrackingSyncCoordinatorTest extends TestBaseImpl
                 }
             });
             assertTrue("Sync coordinator should be cancelled", wasCancelled);
+        }
+    }
+
+    @Test
+    public void testSyncCoordinatorAbortedByExclusion() throws Throwable
+    {
+        try (Cluster cluster = builder().withNodes(3).start())
+        {
+            createTrackedKeyspace(cluster, "5");
+
+            cluster.filters().verbs(Verb.MT_SYNC_REQ.id).drop();
+
+            String failure = cluster.get(1).callOnInstance(() -> {
+                Range<Token> range = fullTokenRange();
+                RepairJobDesc desc = new RepairJobDesc(TimeUUID.Generator.nextTimeUUID(),
+                                                       TimeUUID.Generator.nextTimeUUID(),
+                                                       KS_NAME + '5', "", List.of(range));
+                MutationTrackingSyncCoordinator coordinator = new MutationTrackingSyncCoordinator(
+                    SharedContext.Global.instance, desc, null, ClusterMetadata.current());
+                coordinator.start();
+
+                ClusterMetadataService.instance()
+                                      .commit(AlterRangeExclusions.add(new NodeId(2), KS_NAME + '5',
+                                                                       Collections.singletonList(range)));
+
+                AtomicReference<String> result = new AtomicReference<>();
+                Thread waiter = new Thread(() -> {
+                    try
+                    {
+                        coordinator.awaitCompletion();
+                        result.set("completed");
+                    }
+                    catch (Exception e)
+                    {
+                        Throwable cause = e.getCause() != null ? e.getCause() : e;
+                        result.set(String.valueOf(cause.getMessage()));
+                    }
+                });
+                waiter.start();
+                try
+                {
+                    waiter.join(TimeUnit.SECONDS.toMillis(30));
+                }
+                catch (InterruptedException e)
+                {
+                    Thread.currentThread().interrupt();
+                }
+                coordinator.cancel();
+                return result.get();
+            });
+
+            assertTrue("Sync should be abandoned by the exclusion, got: " + failure,
+                       failure != null && failure.contains("became excluded"));
         }
     }
 }

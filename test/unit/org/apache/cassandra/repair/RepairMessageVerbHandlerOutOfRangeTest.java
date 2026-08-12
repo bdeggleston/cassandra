@@ -53,17 +53,23 @@ import org.apache.cassandra.repair.messages.ValidationResponse;
 import org.apache.cassandra.repair.state.ParticipateState;
 import org.apache.cassandra.replication.MutationJournal;
 import org.apache.cassandra.replication.ValidationOffsets;
+import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.ReplicationType;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.PreviewKind;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.transformations.AlterRangeExclusions;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.ORG_APACHE_CASSANDRA_DISABLE_MBEAN_REGISTRATION;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.MessageDelivery;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.broadcastAddress;
+import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.exclude;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.node1;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.randomInt;
 import static org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper.registerOutgoingMessageSink;
@@ -82,6 +88,8 @@ public class RepairMessageVerbHandlerOutOfRangeTest
     private static final String TEST_NAME = "repair_message_vh_test_";
     private static final String KEYSPACE = TEST_NAME + "cql_keyspace";
     private static final String TABLE = "table1";
+    private static final String TRACKED_KEYSPACE = TEST_NAME + "tracked_ks";
+    private static final String TRACKED_TABLE = "tracked_table1";
     private static List<TableId> tableIds;
 
     static
@@ -97,6 +105,11 @@ public class RepairMessageVerbHandlerOutOfRangeTest
         ServerTestUtils.recreateCMS();
         MutationJournal.start();
         SchemaLoader.schemaDefinition(TEST_NAME);
+        SchemaLoader.createKeyspace(TRACKED_KEYSPACE,
+                                    KeyspaceParams.create(true,
+                                                          Collections.singletonMap("class", "SimpleStrategy"),
+                                                          ReplicationType.tracked),
+                                    SchemaLoader.standardCFMD(TRACKED_KEYSPACE, TRACKED_TABLE));
         ClusterMetadataTestHelper.register(broadcastAddress);
         ServerTestUtils.markCMS();
         StorageService.instance.unsafeSetInitialized();
@@ -277,6 +290,46 @@ public class RepairMessageVerbHandlerOutOfRangeTest
     private static void tryValidationExpectingFailure(ValidationRequest request) throws Exception
     {
         tryValidation(request, true, false);
+    }
+
+    @Test
+    public void testValidationRequestForExcludedRangeIsRefused() throws Exception
+    {
+        setLocalTokens(100);
+        excludeLocalNode(generateRange(10, 20));
+
+        tryValidation(trackedValidationMsg(generateRange(10, 20)), false, false);
+    }
+
+    @Test
+    public void testValidationRequestForUnexcludedRangeIsServed() throws Exception
+    {
+        setLocalTokens(100);
+        excludeLocalNode(generateRange(30, 40));
+
+        tryValidationExpectingSuccess(trackedValidationMsg(generateRange(10, 20)), false);
+    }
+
+    private static void excludeLocalNode(Range<Token> range) throws Exception
+    {
+        exclude(ClusterMetadata.current().myNodeId(), TRACKED_KEYSPACE, range);
+    }
+
+    private static ValidationRequest trackedValidationMsg(Range<Token> range)
+    {
+        TimeUUID parentId = uuid();
+        List<ColumnFamilyStore> stores = Collections.singletonList(Keyspace.open(TRACKED_KEYSPACE)
+                                                                          .getColumnFamilyStore(TRACKED_TABLE));
+        ActiveRepairService.instance().registerParentRepairSession(parentId,
+                                                                  node1,
+                                                                  stores,
+                                                                  Collections.singleton(range),
+                                                                  false,
+                                                                  ActiveRepairService.UNREPAIRED_SSTABLE,
+                                                                  true,
+                                                                  PreviewKind.NONE);
+        return new ValidationRequest(new RepairJobDesc(parentId, uuid(), TRACKED_KEYSPACE, TRACKED_TABLE, Collections.singleton(range)),
+                                     randomInt(), false);
     }
 
     private static void tryValidationExpectingSuccess(ValidationRequest request, boolean isOutOfRange) throws Exception

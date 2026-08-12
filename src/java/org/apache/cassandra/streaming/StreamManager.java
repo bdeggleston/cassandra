@@ -49,7 +49,6 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.streaming.management.StreamEventJMXNotifier;
 import org.apache.cassandra.streaming.management.StreamStateCompositeData;
-import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.listeners.ChangeListener;
 import org.apache.cassandra.utils.TimeUUID;
@@ -63,23 +62,8 @@ public class StreamManager implements StreamManagerMBean
 {
     private static final Logger logger = LoggerFactory.getLogger(StreamManager.class);
 
-    private final ChangeListener.Async tcmListener = new ChangeListener.Async()
-    {
-        @Override
-        public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
-        {
-            // Much the commonest case: no epoch touched the exclusion map.
-            if (next.rangeExclusions == prev.rangeExclusions)
-                return;
-
-            for (RangeExclusions.NewlyExcluded excluded : RangeExclusions.newlyExcluded(prev.rangeExclusions, next.rangeExclusions))
-            {
-                InetAddressAndPort endpoint = next.directory.endpoint(excluded.node);
-                if (endpoint != null)
-                    abortSessionsSourcedFrom(endpoint, excluded.keyspace, excluded.ranges);
-            }
-        }
-    };
+    private final ChangeListener.Async tcmListener =
+        RangeExclusions.listener((endpoint, keyspace, ranges) -> failSessionsSourcedFrom(endpoint, keyspace, ranges));
 
     public static final StreamManager instance = new StreamManager();
 
@@ -384,9 +368,9 @@ public class StreamManager implements StreamManagerMBean
         DatabaseDescriptor.setStreamingSlowEventsLogTimeout(value);
     }
 
-    private int abortSessionsSourcedFrom(InetAddressAndPort node, String keyspace, Collection<Range<Token>> ranges)
+    private int failSessionsSourcedFrom(InetAddressAndPort node, String keyspace, Collection<Range<Token>> ranges)
     {
-        int aborted = 0;
+        int failed = 0;
         for (StreamResultFuture result : Iterables.concat(initiatorStreams.values(), followerStreams.values()))
         {
             for (StreamSession session : result.getCoordinator().getAllStreamSessions())
@@ -394,13 +378,14 @@ public class StreamManager implements StreamManagerMBean
                 if (!session.sourcedFrom(node, keyspace, ranges))
                     continue;
 
-                logger.warn("[Stream #{}] Aborting session with {}: {} is excluded for ranges {} of {}, so its data is " +
-                            "no longer authoritative", session.planId(), session.peer, node, ranges, keyspace);
-                session.abort();
-                aborted++;
+                String reason = String.format("%s is excluded for ranges %s of %s, so its data is no longer authoritative",
+                                              node, ranges, keyspace);
+                logger.warn("[Stream #{}] Failing session with {}: {}", session.planId(), session.peer, reason);
+                session.fail(reason);
+                failed++;
             }
         }
-        return aborted;
+        return failed;
     }
 
     public void registerInitiator(final StreamResultFuture result)

@@ -19,6 +19,8 @@
 package org.apache.cassandra.replication;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -402,6 +404,24 @@ public class MutationTrackingSyncCoordinator
     {
         if (completionFuture.tryFailure(new RuntimeException("Sync cancelled")))
             MutationTrackingService.instance().unregisterSyncCoordinator(this);
+    }
+
+    public boolean covers(InetAddressAndPort node, String keyspace, Collection<Range<Token>> excludedRanges)
+    {
+        if (!this.keyspace.equals(keyspace))
+            return false;
+
+        if (participants != null && !participants.contains(node) && !node.equals(ctx.broadcastAddressAndPort()))
+            return false;
+
+        return Range.intersects(Collections.singleton(range), excludedRanges);
+    }
+
+    public void onExcluded(InetAddressAndPort node, Collection<Range<Token>> excludedRanges)
+    {
+        fail(new RuntimeException(String.format("Mutation tracking sync of range %s of keyspace %s abandoned: participant %s " +
+                                               "became excluded for ranges %s, so its offsets are no longer authoritative",
+                                               range, keyspace, node, excludedRanges)));
     }
 
     public void timeout()

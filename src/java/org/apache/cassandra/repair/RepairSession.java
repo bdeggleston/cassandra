@@ -458,6 +458,24 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
         forceShutdown(exception);
     }
 
+    public void onExcluded(InetAddressAndPort endpoint, String keyspace, Collection<Range<Token>> excludedRanges)
+    {
+        if (!state.keyspace.equals(keyspace) || !state.commonRange.endpoints.contains(endpoint))
+            return;
+
+        if (!Range.intersects(state.commonRange.ranges, excludedRanges))
+            return;
+
+        if (!isFailed.compareAndSet(false, true))
+            return;
+
+        Exception exception = new IOException(String.format("Endpoint %s is excluded for ranges %s of keyspace %s",
+                                                            endpoint, excludedRanges, keyspace));
+        logger.error("{} session abandoned because a participant is no longer authoritative",
+                     previewKind.logPrefix(getId()), exception);
+        forceShutdown(exception);
+    }
+
     public void onIRStateChange(LocalSession session)
     {
         // we should only be registered as listeners for PreviewKind.REPAIRED, but double check here
