@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.BiPredicate;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSortedMap;
@@ -53,7 +54,9 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.Iterables.any;
 
 /**
- * TODO (expected): trim obsoleted shards at some point to keep TCM state manageable
+ * TODO (expected): trim obsoleted shards at some point to keep TCM state manageable.
+ * Any future shard trimming or log purging must check both {@link ShardValue#excluded} and
+ * {@link org.apache.cassandra.tcm.ClusterMetadata#rangeExclusions} before dropping sealed shard state.
  */
 public final class MutationTrackingShards implements MetadataValue<MutationTrackingShards>
 {
@@ -109,33 +112,61 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
         public final long sealingEpoch;
         public final long sealedEpoch;
         public final Participants participants;
+        /** Participants excluded from this shard's seal. */
+        public final Participants excluded;
 
         ShardValue(Participants participants)
         {
-            this(ShardState.ACTIVE, UNSET, UNSET, participants);
+            this(ShardState.ACTIVE, UNSET, UNSET, participants, Participants.EMPTY);
         }
 
         ShardValue(ShardState state, long sealingEpoch, long sealedEpoch, Participants participants)
+        {
+            this(state, sealingEpoch, sealedEpoch, participants, Participants.EMPTY);
+        }
+
+        ShardValue(ShardState state, long sealingEpoch, long sealedEpoch, Participants participants, Participants excluded)
         {
             this.state = state;
             this.sealingEpoch = sealingEpoch;
             this.sealedEpoch = sealedEpoch;
             this.participants = participants;
+            this.excluded = excluded;
         }
 
         ShardValue asDisabled()
         {
-            return new ShardValue(ShardState.DISABLED, UNSET, UNSET, participants);
+            return new ShardValue(ShardState.DISABLED, UNSET, UNSET, participants, Participants.EMPTY);
         }
 
         ShardValue asSealing(long sealingEpoch)
         {
-            return new ShardValue(ShardState.SEALING, sealingEpoch, UNSET, participants);
+            return new ShardValue(ShardState.SEALING, sealingEpoch, UNSET, participants, Participants.EMPTY);
         }
 
         ShardValue asSealed(long sealedEpoch)
         {
-            return new ShardValue(ShardState.SEALED, sealingEpoch, sealedEpoch, participants);
+            return asSealed(sealedEpoch, Participants.EMPTY);
+        }
+
+        ShardValue asSealed(long sealedEpoch, Participants excluded)
+        {
+            return new ShardValue(ShardState.SEALED, sealingEpoch, sealedEpoch, participants, excluded);
+        }
+
+        public ShardValue withoutExcluded(int nodeId)
+        {
+            if (!excluded.contains(nodeId))
+                return this;
+            Set<Integer> remaining = new HashSet<>(excluded.asSet());
+            remaining.remove(nodeId);
+            return new ShardValue(state, sealingEpoch, sealedEpoch, participants,
+                                  remaining.isEmpty() ? Participants.EMPTY : new Participants(remaining));
+        }
+
+        public boolean isPartiallySealed()
+        {
+            return state == ShardState.SEALED && !excluded.asSet().isEmpty();
         }
 
         @Override
@@ -147,19 +178,21 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
             return state == that.state
                 && sealingEpoch == that.sealingEpoch
                 && sealedEpoch == that.sealedEpoch
-                && participants.equals(that.participants);
+                && participants.equals(that.participants)
+                && excluded.equals(that.excluded);
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hash(state, sealingEpoch, sealedEpoch, participants);
+            return Objects.hash(state, sealingEpoch, sealedEpoch, participants, excluded);
         }
 
         @Override
         public String toString()
         {
-            return "state=" + state + ", sealingEpoch=" + sealingEpoch + ", sealedEpoch=" + sealedEpoch + ", participants=" + participants;
+            return "state=" + state + ", sealingEpoch=" + sealingEpoch + ", sealedEpoch=" + sealedEpoch
+                 + ", participants=" + participants + (excluded.asSet().isEmpty() ? "" : ", excluded=" + excluded);
         }
     }
 
@@ -312,6 +345,13 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
      */
     public MutationTrackingShards withSealed(Map<String, ? extends Set<ShardKey>> toSeal, Epoch epoch)
     {
+        return withSealed(toSeal, ImmutableMap.of(), epoch);
+    }
+
+    public MutationTrackingShards withSealed(Map<String, ? extends Set<ShardKey>> toSeal,
+                                             Map<String, ? extends Map<ShardKey, Participants>> excludedByKeyspace,
+                                             Epoch epoch)
+    {
         TreeMap<String, ImmutableMap<ShardKey, ShardValue>> updated = null;
 
         for (Map.Entry<String, ? extends Set<ShardKey>> entry : toSeal.entrySet())
@@ -321,6 +361,7 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
             if (current == null)
                 continue;
 
+            Map<ShardKey, Participants> excludedMap = excludedByKeyspace.get(keyspace);
             TreeMap<ShardKey, ShardValue> shards = null;
             for (ShardKey key : entry.getValue())
             {
@@ -334,7 +375,48 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
                     shards = new TreeMap<>(KEY_COMPARATOR);
                     shards.putAll(current);
                 }
-                shards.put(key, value.asSealed(epoch.getEpoch()));
+                Participants excluded = excludedMap != null ? excludedMap.getOrDefault(key, Participants.EMPTY) : Participants.EMPTY;
+                shards.put(key, value.asSealed(epoch.getEpoch(), excluded));
+            }
+
+            if (shards != null)
+            {
+                if (updated == null)
+                    updated = new TreeMap<>(keyspaces);
+                updated.put(keyspace, ImmutableSortedMap.copyOfSorted(shards));
+            }
+        }
+
+        return updated == null ? this : new MutationTrackingShards(lastModified, ImmutableMap.copyOf(updated));
+    }
+
+    public MutationTrackingShards withoutExcluded(int nodeId)
+    {
+        return withoutExcluded(nodeId, (ks, key) -> true);
+    }
+
+    public MutationTrackingShards withoutExcluded(int nodeId, BiPredicate<String, ShardKey> filter)
+    {
+        TreeMap<String, ImmutableMap<ShardKey, ShardValue>> updated = null;
+
+        for (Map.Entry<String, ImmutableMap<ShardKey, ShardValue>> entry : keyspaces.entrySet())
+        {
+            String keyspace = entry.getKey();
+            ImmutableMap<ShardKey, ShardValue> current = entry.getValue();
+
+            TreeMap<ShardKey, ShardValue> shards = null;
+            for (Map.Entry<ShardKey, ShardValue> shard : current.entrySet())
+            {
+                ShardValue value = shard.getValue();
+                if (!value.excluded.contains(nodeId) || !filter.test(keyspace, shard.getKey()))
+                    continue;
+
+                if (shards == null)
+                {
+                    shards = new TreeMap<>(KEY_COMPARATOR);
+                    shards.putAll(current);
+                }
+                shards.put(shard.getKey(), value.withoutExcluded(nodeId));
             }
 
             if (shards != null)
@@ -405,6 +487,7 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
                     out.writeUnsignedVInt(shard.getValue().sealingEpoch);
                     out.writeUnsignedVInt(shard.getValue().sealedEpoch);
                     Participants.serializer.serialize(shard.getValue().participants, out);
+                    Participants.serializer.serialize(shard.getValue().excluded, out);
                 }
             }
         }
@@ -429,7 +512,8 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
                     long sealingEpoch = in.readUnsignedVInt();
                     long sealedEpoch = in.readUnsignedVInt();
                     Participants participants = Participants.serializer.deserialize(in);
-                    shards.put(new ShardKey(range, sinceEpoch), new ShardValue(state, sealingEpoch, sealedEpoch, participants));
+                    Participants excluded = Participants.serializer.deserialize(in);
+                    shards.put(new ShardKey(range, sinceEpoch), new ShardValue(state, sealingEpoch, sealedEpoch, participants, excluded));
                 }
                 keyspaces.put(keyspace, shards.build());
             }
@@ -454,6 +538,7 @@ public final class MutationTrackingShards implements MetadataValue<MutationTrack
                     size += TypeSizes.sizeofUnsignedVInt(shard.getValue().sealingEpoch);
                     size += TypeSizes.sizeofUnsignedVInt(shard.getValue().sealedEpoch);
                     size += Participants.serializer.serializedSize(shard.getValue().participants);
+                    size += Participants.serializer.serializedSize(shard.getValue().excluded);
                 }
             }
             return size;

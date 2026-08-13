@@ -574,7 +574,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             shard = lookUpShardForUnknownLog(mutation, false);
         if (null != shard)
         {
-            if (shard.isSealed())
+            if (shard.isLocallySealed())
                 throw new CoordinatorBehindException(format("Cannot write to sealed shard %s for log %s in keyspace %s",
                                                             shard, logId, mutation.getKeyspaceName()));
             return new TrackedWrite(shard, mutation, false);
@@ -641,7 +641,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
                         : null;
             if (null != shard)
             {
-                if (!isReplay && shard.isSealed())
+                if (!isReplay && shard.isLocallySealed())
                     throw new CoordinatorBehindException(format("Cannot write to sealed shard %s for log %s in keyspace %s",
                                                                 shard, mutation.id().asLogId(), mutation.getKeyspaceName()));
 
@@ -1100,7 +1100,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             return true;
 
         Shard shard = getShardNullable(id.asLogId());
-        if (shard == null || !shard.isSealed())
+        if (shard == null || !shard.isLocallySealed())
             return true;
 
         logger.trace("Refusing mutation {} for sealed shard {}/{}@{}", id, shard.keyspace, shard.range, shard.sinceEpoch);
@@ -1113,6 +1113,13 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         return log2ShardMap.get(logId);
     }
 
+    @Nullable
+    public ShardMetadata getShardMetadata(CoordinatorLogId logId)
+    {
+        Shard shard = getShardNullable(logId);
+        return shard != null ? new ShardMetadata(shard.keyspace, shard.sinceEpoch, shard.range, shard.participants,
+                                                 shard.state(), shard.excludedFromSeal()) : null;
+    }
     /**
      * @return participants for an existing log id
      */
@@ -1472,7 +1479,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
                 if (shard == null)
                     shard = loadShard(keyspace, key, value, localNodeId, logIdProvider, onNewLog);
                 else
-                    shard.setState(value.state);
+                    shard.setState(value.state, value.excluded);
 
                 updated.add(shard);
             }
@@ -1493,7 +1500,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
                                        LongSupplier logIdProvider,
                                        BiConsumer<Shard, CoordinatorLog> onNewLog)
         {
-            Shard shard = Shard.load(localNodeId, keyspace, key.sinceEpoch, key.range, value.participants, value.state, logIdProvider, onNewLog);
+            Shard shard = Shard.load(localNodeId, keyspace, key.sinceEpoch, key.range, value.participants, value.state, value.excluded, logIdProvider, onNewLog);
             // saves the new primary log to the system table
             shard.persistLogsToSystemTable();
             return shard;

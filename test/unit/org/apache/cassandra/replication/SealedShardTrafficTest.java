@@ -449,4 +449,145 @@ public class SealedShardTrafficTest
         assertTrue("the shard should still be sealed", shardOf(service, shard.sinceEpoch).isSealed());
         assertTrue(shard.collectLocallyMissingOffsets().isEmpty());
     }
+
+    @Test
+    public void partialSealDropsOutOfSummariesLikeAFullSeal()
+    {
+        MutationTrackingService service = serviceWithOneShard();
+        Shard shard = onlyShard(service);
+        write(shard);
+        Token written = writtenToken();
+
+        assertFalse(summaryForKey(shard, written).isEmpty());
+
+        partiallySeal(shard, OTHER_PARTICIPANT);
+
+        assertTrue("a partial seal must drop out of summaries, as a full seal does",
+                   summaryForKey(shard, written).isEmpty());
+        assertTrue(
+                   summaryForRange(shard, rowRangeEndingAt(written)).isEmpty());
+    }
+
+    @Test
+    public void partialSealIsSealedButStillOutstanding()
+    {
+        MutationTrackingService service = serviceWithOneShard();
+        Shard shard = onlyShard(service);
+
+        assertFalse(shard.isSealed());
+        
+        partiallySeal(shard, OTHER_PARTICIPANT);
+
+        assertTrue(shard.isSealed());
+        assertTrue(shard.isPartiallySealed());
+
+        shard.clearSealExclusion(OTHER_PARTICIPANT);
+
+        assertTrue(shard.isSealed());
+        assertFalse("clearing the last one completes the seal", shard.isPartiallySealed());
+        assertFalse(shard.isPartiallySealed());
+    }
+
+    @Test
+    public void completingAPartialSealNeverLeavesSealed()
+    {
+        MutationTrackingService service = serviceWithOneShard();
+        Shard shard = onlyShard(service);
+
+        partiallySeal(shard, OTHER_PARTICIPANT);
+        assertEquals(Shard.State.SEALED, shard.state());
+
+        shard.clearSealExclusion(OTHER_PARTICIPANT);
+        assertEquals("completing a partial seal must not move the state", Shard.State.SEALED, shard.state());
+
+        shard.clearSealExclusion(OTHER_PARTICIPANT);
+        assertFalse(shard.isPartiallySealed());
+    }
+
+    @Test
+    public void partialSealRoundTripsThroughSystemTables()
+    {
+        MutationTrackingService service = serviceWithOneShard();
+        Shard shard = onlyShard(service);
+        partiallySeal(shard, OTHER_PARTICIPANT);
+
+        Shard reloaded = reloadOnlyShard(shard);
+
+        assertEquals(Shard.State.SEALED, reloaded.state());
+        assertEquals(shard.excludedFromSeal().asSet(), reloaded.excludedFromSeal().asSet());
+        assertTrue("it is still a partial seal after a restart", reloaded.isPartiallySealed());
+    }
+
+    @Test
+    public void fullSealRoundTripsThroughSystemTables()
+    {
+        MutationTrackingService service = serviceWithOneShard();
+        Shard shard = onlyShard(service);
+        seal(shard);
+
+        Shard reloaded = reloadOnlyShard(shard);
+
+        assertEquals(Shard.State.SEALED, reloaded.state());
+        assertFalse("a full seal must not reload as partial", reloaded.isPartiallySealed());
+    }
+
+    private static Shard reloadOnlyShard(Shard shard)
+    {
+        AtomicInteger hostLogId = new AtomicInteger(1000);
+        List<Shard> loaded = Shard.loadFromSystemTables(shard.localNodeId,
+                                                        () -> CoordinatorLogId.asLong(shard.localNodeId, hostLogId.getAndIncrement()),
+                                                        (s, l) -> {});
+        for (Shard candidate : loaded)
+        {
+            if (candidate.keyspace.equals(TEST_KEYSPACE) && candidate.sinceEpoch == shard.sinceEpoch
+                && candidate.range.equals(shard.range))
+                return candidate;
+        }
+        throw new AssertionError("shard was not persisted: " + shard);
+    }
+
+    @Test
+    public void aPartialSealStillCountsItsExcludedParticipantForRetention()
+    {
+        Shard shard = twoParticipantShard();
+        shard.markSealing();
+        shard.markSealed(new Participants(Collections.singletonList(OTHER_PARTICIPANT)));
+
+        assertTrue("precondition: this is a partial seal", shard.isPartiallySealed());
+        assertTrue("the excluded participant must stay in the shard's participant set, because the durable-purge "
+                   + "intersection spans participants and that is what keeps recovery data alive",
+                   shard.participants.asSet().contains(OTHER_PARTICIPANT));
+        assertTrue("nothing in a partially sealed shard may be durably reconciled while it is outstanding",
+                   durablyReconciledIsEmpty(shard));
+    }
+
+    private static boolean durablyReconciledIsEmpty(Shard shard)
+    {
+        Log2OffsetsMap.Mutable into = new Log2OffsetsMap.Mutable();
+        shard.collectDurablyReconciledOffsets(into);
+        return into.idCount() == 0;
+    }
+
+    private static Shard twoParticipantShard()
+    {
+        int localNodeId = ClusterMetadata.current().myNodeId().id();
+        AtomicInteger hostLogId = new AtomicInteger(500);
+        return new Shard(localNodeId,
+                         TEST_KEYSPACE,
+                         Epoch.EMPTY.getEpoch(),
+                         range("a", "z"),
+                         new Participants(List.of(localNodeId, OTHER_PARTICIPANT)),
+                         () -> CoordinatorLogId.asLong(localNodeId, hostLogId.getAndIncrement()),
+                         (s, l) -> {});
+    }
+
+    private static final int OTHER_PARTICIPANT = 99;
+
+    private static void partiallySeal(Shard shard, int unreconciled)
+    {
+        shard.markSealing();
+        shard.markSealed(new Participants(Collections.singletonList(unreconciled)));
+        assertTrue(shard.isSealed());
+        assertTrue(shard.isPartiallySealed());
+    }
 }

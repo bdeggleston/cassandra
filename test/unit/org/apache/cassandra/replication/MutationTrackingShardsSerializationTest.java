@@ -74,6 +74,17 @@ public class MutationTrackingShardsSerializationTest
         roundtrip(new MutationTrackingShards(Epoch.create(1_000_001), ImmutableMap.of("ks1", ks1, "ks2", ks2)));
     }
 
+    @Test
+    public void testSealedWithExcludedParticipants() throws IOException
+    {
+        ImmutableMap<ShardKey, ShardValue> ks = ImmutableMap.of(
+            key(-100, 0, 3), new ShardValue(ShardState.SEALED, 9, 12, participants(1, 2, 3), participants(3)),
+            key(0, 100, 4),  new ShardValue(ShardState.SEALED, 10, 15, participants(1, 2, 3, 4), participants(2, 4)),
+            key(100, 200, 5), new ShardValue(ShardState.SEALED, 11, 16, participants(1, 2, 3), Participants.EMPTY));
+
+        roundtrip(new MutationTrackingShards(Epoch.create(16), ImmutableMap.of("ks_excl", ks)));
+    }
+
     private static void roundtrip(MutationTrackingShards shards) throws IOException
     {
         for (Version version : Version.values())

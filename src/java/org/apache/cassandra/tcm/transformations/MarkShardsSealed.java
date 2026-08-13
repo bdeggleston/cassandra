@@ -33,6 +33,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
+import org.apache.cassandra.replication.Participants;
 import org.apache.cassandra.replication.ShardState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Transformation;
@@ -47,12 +48,32 @@ public class MarkShardsSealed implements Transformation
     public static final Serializer serializer = new Serializer();
 
     public final ImmutableMap<String, ImmutableSet<ShardKey>> shards;
+    public final ImmutableMap<String, ImmutableMap<ShardKey, Participants>> excluded;
 
     public MarkShardsSealed(Map<String, ? extends Set<ShardKey>> shards)
+    {
+        this(shards, ImmutableMap.of());
+    }
+
+    public MarkShardsSealed(Map<String, ? extends Set<ShardKey>> shards,
+                            Map<String, ? extends Map<ShardKey, Participants>> excluded)
     {
         ImmutableMap.Builder<String, ImmutableSet<ShardKey>> builder = ImmutableMap.builderWithExpectedSize(shards.size());
         shards.forEach((keyspace, keys) -> builder.put(keyspace, ImmutableSet.copyOf(keys)));
         this.shards = builder.build();
+
+        ImmutableMap.Builder<String, ImmutableMap<ShardKey, Participants>> excludedBuilder = ImmutableMap.builderWithExpectedSize(excluded.size());
+        excluded.forEach((keyspace, map) -> {
+            ImmutableMap.Builder<ShardKey, Participants> perShard = ImmutableMap.builder();
+            map.forEach((key, participants) -> {
+                if (!participants.asSet().isEmpty())
+                    perShard.put(key, participants);
+            });
+            ImmutableMap<ShardKey, Participants> built = perShard.build();
+            if (!built.isEmpty())
+                excludedBuilder.put(keyspace, built);
+        });
+        this.excluded = excludedBuilder.build();
     }
 
     @Override
@@ -80,7 +101,7 @@ public class MarkShardsSealed implements Transformation
 
         ClusterMetadata.Transformer next =
             prev.transformer()
-                .with(prev.mutationTrackingShards.withSealed(shards, prev.nextEpoch()));
+                .with(prev.mutationTrackingShards.withSealed(shards, excluded, prev.nextEpoch()));
 
         return Transformation.success(next, LockedRanges.AffectedRanges.EMPTY);
     }
@@ -88,7 +109,7 @@ public class MarkShardsSealed implements Transformation
     @Override
     public String toString()
     {
-        return "MarkShardsSealed{shards=" + shards + '}';
+        return "MarkShardsSealed{shards=" + shards + (excluded.isEmpty() ? "" : ", excluded=" + excluded) + '}';
     }
 
     @Override
@@ -97,13 +118,13 @@ public class MarkShardsSealed implements Transformation
         if (this == o) return true;
         if (!(o instanceof MarkShardsSealed)) return false;
         MarkShardsSealed that = (MarkShardsSealed) o;
-        return shards.equals(that.shards);
+        return shards.equals(that.shards) && excluded.equals(that.excluded);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(shards);
+        return Objects.hash(shards, excluded);
     }
 
     public static final class Serializer implements AsymmetricMetadataSerializer<Transformation, MarkShardsSealed>
@@ -117,11 +138,14 @@ public class MarkShardsSealed implements Transformation
             {
                 out.writeUTF(entry.getKey());
                 out.writeUnsignedVInt32(entry.getValue().size());
+                ImmutableMap<ShardKey, Participants> excludedForKs = transformation.excluded.get(entry.getKey());
                 for (ShardKey key : entry.getValue())
                 {
                     Token.metadataSerializer.serialize(key.range.left, out, version);
                     Token.metadataSerializer.serialize(key.range.right, out, version);
                     out.writeVInt(key.sinceEpoch);
+                    Participants ex = excludedForKs != null ? excludedForKs.getOrDefault(key, Participants.EMPTY) : Participants.EMPTY;
+                    Participants.serializer.serialize(ex, out);
                 }
             }
         }
@@ -132,20 +156,29 @@ public class MarkShardsSealed implements Transformation
             IPartitioner partitioner = ClusterMetadata.current().partitioner;
             int keyspaceCount = in.readUnsignedVInt32();
             ImmutableMap.Builder<String, ImmutableSet<ShardKey>> shards = ImmutableMap.builderWithExpectedSize(keyspaceCount);
+            ImmutableMap.Builder<String, ImmutableMap<ShardKey, Participants>> excluded = ImmutableMap.builder();
             for (int i = 0; i < keyspaceCount; i++)
             {
                 String keyspace = in.readUTF();
                 int keyCount = in.readUnsignedVInt32();
                 ImmutableSet.Builder<ShardKey> keys = ImmutableSet.builderWithExpectedSize(keyCount);
+                ImmutableMap.Builder<ShardKey, Participants> excludedForKs = ImmutableMap.builder();
                 for (int j = 0; j < keyCount; j++)
                 {
                     Range<Token> range = new Range<>(Token.metadataSerializer.deserialize(in, partitioner, version),
                                                      Token.metadataSerializer.deserialize(in, partitioner, version));
-                    keys.add(new ShardKey(range, in.readVInt()));
+                    ShardKey key = new ShardKey(range, in.readVInt());
+                    keys.add(key);
+                    Participants ex = Participants.serializer.deserialize(in);
+                    if (!ex.asSet().isEmpty())
+                        excludedForKs.put(key, ex);
                 }
                 shards.put(keyspace, keys.build());
+                ImmutableMap<ShardKey, Participants> builtEx = excludedForKs.build();
+                if (!builtEx.isEmpty())
+                    excluded.put(keyspace, builtEx);
             }
-            return new MarkShardsSealed(shards.build());
+            return new MarkShardsSealed(shards.build(), excluded.build());
         }
 
         @Override
@@ -157,11 +190,14 @@ public class MarkShardsSealed implements Transformation
             {
                 size += TypeSizes.sizeof(entry.getKey());
                 size += TypeSizes.sizeofUnsignedVInt(entry.getValue().size());
+                ImmutableMap<ShardKey, Participants> excludedForKs = transformation.excluded.get(entry.getKey());
                 for (ShardKey key : entry.getValue())
                 {
                     size += Token.metadataSerializer.serializedSize(key.range.left, version);
                     size += Token.metadataSerializer.serializedSize(key.range.right, version);
                     size += TypeSizes.sizeofVInt(key.sinceEpoch);
+                    Participants ex = excludedForKs != null ? excludedForKs.getOrDefault(key, Participants.EMPTY) : Participants.EMPTY;
+                    size += Participants.serializer.serializedSize(ex);
                 }
             }
             return size;

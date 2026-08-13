@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -73,6 +74,8 @@ public class Shard
     @Nullable
     private volatile CoordinatorLogPrimary currentLocalLog;
     private volatile ShardState state = ShardState.ACTIVE;
+
+    private volatile Participants excludedFromSeal = Participants.EMPTY;
 
     Shard(int localNodeId,
           String keyspace,
@@ -232,7 +235,7 @@ public class Shard
     void updateReplicatedOffsets(List<? extends Offsets> offsets, boolean durable, InetAddressAndPort onHost)
     {
         // Ignore peer offset claims on sealed shards to avoid resurrecting sub-quorum mutations.
-        if (state == ShardState.SEALED)
+        if (isLocallySealed())
         {
             logger.trace("{} ignoring replicated offsets from {}: shard is sealed", this, onHost);
             return;
@@ -251,7 +254,7 @@ public class Shard
     boolean startWriting(Mutation mutation, boolean isReplay)
     {
         // Replay applies committed mutations even on sealed shards.
-        if (!isReplay && state == ShardState.SEALED)
+        if (!isReplay && isLocallySealed())
         {
             logger.trace("{} refusing to start writing {}: shard is sealed", this, mutation.id());
             return false;
@@ -465,7 +468,7 @@ public class Shard
      */
     private CoordinatorLog createNewLog(long logId)
     {
-        if (state == ShardState.SEALED)
+        if (isLocallySealed())
             throw new IllegalStateException(format("%s cannot create log %s: shard is sealed", this, new CoordinatorLogId(logId)));
 
         return createNewLogForReplay(logId);
@@ -497,8 +500,23 @@ public class Shard
                       LongSupplier logIdProvider,
                       BiConsumer<Shard, CoordinatorLog> onNewLog)
     {
+        return load(localNodeId, keyspace, sinceEpoch, range, participants, state, Participants.EMPTY, logIdProvider, onNewLog);
+    }
+
+    static Shard load(int localNodeId,
+                      String keyspace,
+                      long sinceEpoch,
+                      Range<Token> range,
+                      Participants participants,
+                      ShardState state,
+                      Participants excludedFromSeal,
+                      LongSupplier logIdProvider,
+                      BiConsumer<Shard, CoordinatorLog> onNewLog)
+    {
         List<CoordinatorLog> logs = CoordinatorLog.loadFromSystemTable(keyspace, sinceEpoch, range, localNodeId);
-        return new Shard(localNodeId, keyspace, sinceEpoch, range, participants, state, logs, logIdProvider, onNewLog);
+        Shard shard = new Shard(localNodeId, keyspace, sinceEpoch, range, participants, state, logs, logIdProvider, onNewLog);
+        shard.excludedFromSeal = excludedFromSeal;
+        return shard;
     }
 
     void persistLogsToSystemTable()
@@ -512,7 +530,6 @@ public class Shard
         for (CoordinatorLog log : logs.values())
             log.updateLogsInSystemTable();
     }
-
     /*
      * Sealing
      */
@@ -579,12 +596,17 @@ public class Shard
         return state == ShardState.SEALED;
     }
 
-    boolean isActive()
+    public boolean isLocallySealed()
+    {
+        return state == ShardState.SEALED && !excludedFromSeal.contains(localNodeId);
+    }
+
+    public boolean isActive()
     {
         return state == ShardState.ACTIVE;
     }
 
-    ShardState state()
+    public ShardState state()
     {
         return state;
     }
@@ -592,6 +614,22 @@ public class Shard
     void setState(ShardState state)
     {
         this.state = state;
+    }
+
+    void setState(ShardState state, Participants excludedFromSeal)
+    {
+        this.excludedFromSeal = excludedFromSeal;
+        this.state = state;
+    }
+
+    public boolean isPartiallySealed()
+    {
+        return state == ShardState.SEALED && !excludedFromSeal.asSet().isEmpty();
+    }
+
+    public Participants excludedFromSeal()
+    {
+        return excludedFromSeal;
     }
 
     public Range<Token> tokenRange()

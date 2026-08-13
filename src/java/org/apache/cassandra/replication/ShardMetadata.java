@@ -30,23 +30,41 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 
 public final class ShardMetadata
 {
-    final String keyspace;
-    final long sinceEpoch;
-    final Range<Token> range;
-    final Participants participants;
+    public final String keyspace;
+    public final long sinceEpoch;
+    public final Range<Token> range;
+    public final Participants participants;
 
-    ShardMetadata(String keyspace, long sinceEpoch, Range<Token> range, Participants participants)
+    // Excluded from equals/hashCode: ShardMetadata identity is (keyspace, sinceEpoch, range, participants).
+    public final ShardState state;
+    public final Participants excludedFromSeal;
+
+    public ShardMetadata(String keyspace, long sinceEpoch, Range<Token> range, Participants participants)
+    {
+        this(keyspace, sinceEpoch, range, participants, ShardState.ACTIVE, Participants.EMPTY);
+    }
+
+    public ShardMetadata(String keyspace, long sinceEpoch, Range<Token> range, Participants participants,
+                         ShardState state, Participants excludedFromSeal)
     {
         this.keyspace = keyspace;
         this.sinceEpoch = sinceEpoch;
         this.range = range;
         this.participants = participants;
+        this.state = state;
+        this.excludedFromSeal = excludedFromSeal;
+    }
+
+    boolean isPartiallySealed()
+    {
+        return state == ShardState.SEALED && !excludedFromSeal.asSet().isEmpty();
     }
 
     @Override
     public String toString()
     {
-        return '{' + keyspace + ", " + range + ", sinceEpoch=" + sinceEpoch + ", participants=" + participants + '}';
+        return '{' + keyspace + ", " + range + ", sinceEpoch=" + sinceEpoch + ", participants=" + participants
+             + ", state=" + state + (excludedFromSeal.asSet().isEmpty() ? "" : ", excluded=" + excludedFromSeal) + '}';
 
     }
 
@@ -77,6 +95,9 @@ public final class ShardMetadata
             out.writeLong(response.sinceEpoch);
             AbstractBounds.tokenSerializer.serialize(response.range, out, version.messagingVersion());
             Participants.serializer.serialize(response.participants, out);
+            // Serialize by name so enum reordering does not break compatibility.
+            out.writeUTF(response.state.name());
+            Participants.serializer.serialize(response.excludedFromSeal, out);
         }
 
         @Override
@@ -86,7 +107,9 @@ public final class ShardMetadata
             long sinceEpoch = in.readLong();
             Range<Token> range = (Range<Token>) AbstractBounds.tokenSerializer.deserialize(in, IPartitioner.global(), version.messagingVersion());
             Participants participants = Participants.serializer.deserialize(in);
-            return new ShardMetadata(keyspace, sinceEpoch, range, participants);
+            ShardState state = ShardState.valueOf(in.readUTF());
+            Participants excludedFromSeal = Participants.serializer.deserialize(in);
+            return new ShardMetadata(keyspace, sinceEpoch, range, participants, state, excludedFromSeal);
         }
 
         @Override
@@ -97,6 +120,8 @@ public final class ShardMetadata
             size += TypeSizes.sizeof(response.sinceEpoch);
             size += AbstractBounds.tokenSerializer.serializedSize(response.range, version.messagingVersion());
             size += Participants.serializer.serializedSize(response.participants);
+            size += TypeSizes.sizeof(response.state.name());
+            size += Participants.serializer.serializedSize(response.excludedFromSeal);
             return size;
         }
     };
