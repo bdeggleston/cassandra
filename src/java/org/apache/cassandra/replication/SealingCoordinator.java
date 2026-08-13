@@ -20,8 +20,11 @@ package org.apache.cassandra.replication;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,10 +33,13 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
+
+import com.google.common.annotations.VisibleForTesting;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -509,10 +515,121 @@ public final class SealingCoordinator
     private static void seal(ClusterMetadata metadata, Epoch markedSealingAt, @Nullable NodeId withoutNode)
     {
         Set<ShardMetadata> shards = metadata.mutationTrackingShards.markedSealingAt(markedSealingAt);
-        awaitEpoch(shards, withoutNode, markedSealingAt); // wait for all involved replicas to mirror the shards marked SEALING
-        drain(shards, withoutNode);                       // drain in-flight local writes
-        reconcile(shards, withoutNode);                   // wait for logs to reconcile
-        complete(shards);                                 // SEALING -> SEALED for each Shard
+        List<SealTargets> alive = resolveTargets(metadata, shards, withoutNode);
+        Map<SealTargets, Throwable> failed = new LinkedHashMap<>();
+
+        refuseShardsWithNoParticipant(alive, failed);
+
+        awaitEpoch(alive, failed, markedSealingAt); // wait for all involved replicas to mirror the shards marked SEALING
+        drain(alive, failed);                       // drain in-flight local writes
+        reconcile(alive, failed);                   // wait for logs to reconcile
+        complete(alive);                            // SEALING -> SEALED for each Shard in TCM
+
+        if (!failed.isEmpty())
+        {
+            for (Map.Entry<SealTargets, Throwable> entry : failed.entrySet())
+                logger.warn("Failed to seal {}", entry.getKey().shard, entry.getValue());
+
+            throw getSealedException(failed);
+        }
+    }
+
+    private static void refuseShardsWithNoParticipant(List<SealTargets> alive, Map<SealTargets, Throwable> failed)
+    {
+        for (Iterator<SealTargets> iter = alive.iterator(); iter.hasNext(); )
+        {
+            SealTargets target = iter.next();
+            if (target.endpoints.isEmpty())
+            {
+                failed.put(target, new RuntimeException(
+                    format("Cannot seal range %s of keyspace %s: every participant is excluded for that range (%s), so no "
+                           + "replica can define the sealed set",
+                           target.shard.range, target.shard.keyspace, target.excluded.asSet())));
+                iter.remove();
+            }
+        }
+    }
+
+    private static RuntimeException getSealedException(Map<SealTargets, Throwable> failed)
+    {
+        StringBuilder sb = new StringBuilder("Failed to seal ").append(failed.size()).append(" shard(s):");
+        for (Map.Entry<SealTargets, Throwable> entry : failed.entrySet())
+            sb.append("\n  ").append(entry.getKey().shard).append(" -> ").append(entry.getValue());
+
+        RuntimeException e = new RuntimeException(sb.toString());
+        for (Throwable cause : failed.values())
+            e.addSuppressed(cause);
+        return e;
+    }
+
+    private static void perShard(List<SealTargets> alive,
+                                 Map<SealTargets, Throwable> failed,
+                                 Consumer<SealTargets> phase)
+    {
+        for (Iterator<SealTargets> iter = alive.iterator(); iter.hasNext(); )
+        {
+            SealTargets shard = iter.next();
+            try
+            {
+                phase.accept(shard);
+            }
+            catch (UncheckedInterruptedException e)
+            {
+                throw e;
+            }
+            catch (Throwable t)
+            {
+                failed.put(shard, t);
+                iter.remove();
+            }
+        }
+    }
+
+    /** Non-excluded targets and excluded participants for a shard seal, resolved once before seal phases run. */
+    @VisibleForTesting
+    static final class SealTargets
+    {
+        final ShardMetadata shard;
+        final List<InetAddressAndPort> endpoints;
+        final Participants excluded;
+
+        SealTargets(ShardMetadata shard, List<InetAddressAndPort> endpoints, Participants excluded)
+        {
+            this.shard = shard;
+            this.endpoints = endpoints;
+            this.excluded = excluded;
+        }
+
+        @Override
+        public String toString()
+        {
+            return shard.toString();
+        }
+    }
+
+    @VisibleForTesting
+    static List<SealTargets> resolveTargets(ClusterMetadata metadata, Set<ShardMetadata> shards, @Nullable NodeId withoutNode)
+    {
+        List<SealTargets> targets = new ArrayList<>(shards.size());
+        for (ShardMetadata shard : shards)
+        {
+            Set<NodeId> excluded = excludedParticipants(metadata, shard);
+            List<InetAddressAndPort> endpoints = new ArrayList<>(shard.participants.size());
+            for (int i = 0, size = shard.participants.size(); i < size; i++)
+            {
+                NodeId nodeId = new NodeId(shard.participants.get(i));
+                if (nodeId.equals(withoutNode) || excluded.contains(nodeId))
+                    continue;
+
+                InetAddressAndPort endpoint = metadata.directory.endpoint(nodeId);
+                if (endpoint != null)
+                    endpoints.add(endpoint);
+                else
+                    logger.debug("Participant node {} has no registered endpoint in directory", nodeId);
+            }
+            targets.add(new SealTargets(shard, endpoints, asParticipants(excluded)));
+        }
+        return targets;
     }
 
     /**
@@ -522,13 +639,10 @@ public final class SealingCoordinator
      * So what we have to do is to wait for all affected replicas to reach at least the epoch
      * of this change and for MTS to process its TCM post-commit callback.
      */
-    private static void awaitEpoch(Set<ShardMetadata> shards, @Nullable NodeId withoutNode, Epoch epoch)
+    private static void awaitEpoch(List<SealTargets> alive, Map<SealTargets, Throwable> failed, Epoch epoch)
     {
-        Set<InetAddressAndPort> endpoints = new HashSet<>();
-        for (ShardMetadata shard : shards)
-            endpoints.addAll(toEndpoints(shard.participants, withoutNode));
-
-        executeWithRetry("awaiting epoch " + epoch, Map.of(epoch, endpoints), AwaitEpoch::poll);
+        perShard(alive, failed, target ->
+            executeWithRetry("awaiting epoch " + epoch, Map.of(epoch, target.endpoints), AwaitEpoch::poll));
     }
 
     static class StepCallback<T> implements RequestCallback<T>
@@ -599,18 +713,6 @@ public final class SealingCoordinator
     private static final int MAX_RETRIES = CassandraRelevantProperties.SHARD_SEALING_RETRIES.getInt();
     private static final long INITIAL_BACKOFF_MS = 200;
     private static final long MAX_BACKOFF_MS = 2000;
-
-    private static void executeWithRetry(
-        String operationName,
-        Set<ShardMetadata> shards,
-        @Nullable NodeId withoutNode,
-        BiFunction<ShardMetadata, Set<InetAddressAndPort>, StepCallback<?>> stepRunner)
-    {
-        Map<ShardMetadata, Set<InetAddressAndPort>> endpoints = new HashMap<>();
-        for (ShardMetadata shard : shards)
-            endpoints.put(shard, new HashSet<>(toEndpoints(shard.participants, withoutNode)));
-        executeWithRetry(operationName, endpoints, stepRunner);
-    }
 
     private static <K> void executeWithRetry(
         String operationName,
@@ -686,37 +788,37 @@ public final class SealingCoordinator
         return Math.min(MAX_BACKOFF_MS, (long) (currentBackoffMs * 1.5));
     }
 
-    private static void drain(Set<ShardMetadata> shards, @Nullable NodeId withoutNode)
+    private static void drain(List<SealTargets> alive, Map<SealTargets, Throwable> failed)
     {
-        executeWithRetry("draining shards", shards, withoutNode, (shard, endpoints) ->
-            Drain.poll(shard.keyspace, shard.sinceEpoch, shard.range, endpoints));
+        perShard(alive, failed, target ->
+            executeWithRetry("draining shard " + target.shard, Map.of(target.shard, target.endpoints), (shard, endpoints) ->
+                Drain.poll(shard.keyspace, shard.sinceEpoch, shard.range, endpoints)));
     }
 
     /**
      * For each of the shards, capture the witnessed union then poll each participant until it has
      * caught up and witnessed the entire offset union itself.
      */
-    private static void reconcile(Set<ShardMetadata> shards, @Nullable NodeId withoutNode)
+    private static void reconcile(List<SealTargets> alive, Map<SealTargets, Throwable> failed)
     {
-        for (ShardMetadata shard : shards)
-            reconcile(shard, withoutNode);
+        perShard(alive, failed, SealingCoordinator::reconcile);
     }
 
-    private static void reconcile(ShardMetadata shard, @Nullable NodeId withoutNode)
+    private static void reconcile(SealTargets target)
     {
         // capture shard's witnessed offsets once
-        Log2OffsetsMap.Mutable offsets = captureWitnessedOffsets(shard, withoutNode);
+        Log2OffsetsMap.Mutable offsets = captureWitnessedOffsets(target);
         // poll every participant until they've each witnessed the union of offsets
-        for (InetAddressAndPort endpoint : toEndpoints(shard.participants, withoutNode))
-            pollUntilWitnesses(shard, offsets, endpoint);
+        for (InetAddressAndPort endpoint : target.endpoints)
+            pollUntilWitnesses(target.shard, offsets, endpoint);
     }
 
-    private static Log2OffsetsMap.Mutable captureWitnessedOffsets(ShardMetadata shard, @Nullable NodeId withoutNode)
+    private static Log2OffsetsMap.Mutable captureWitnessedOffsets(SealTargets target)
     {
-        List<InetAddressAndPort> endpoints = toEndpoints(shard.participants, withoutNode);
-        if (endpoints.isEmpty())
+        if (target.endpoints.isEmpty())
             return new Log2OffsetsMap.Mutable();
 
+        ShardMetadata shard = target.shard;
         long backoffMs = INITIAL_BACKOFF_MS;
         long timeoutMs = DatabaseDescriptor.getShardSealingTimeout(MILLISECONDS);
         int attempts = 0;
@@ -726,7 +828,7 @@ public final class SealingCoordinator
         {
             try
             {
-                return ReconcileCapture.capture(shard.keyspace, shard.sinceEpoch, shard.range, endpoints)
+                return ReconcileCapture.capture(shard.keyspace, shard.sinceEpoch, shard.range, target.endpoints)
                                        .get(timeoutMs, MILLISECONDS);
             }
             catch (InterruptedException e)
@@ -776,17 +878,23 @@ public final class SealingCoordinator
     }
 
     /**
-     * Mark the (drained and reconciled) shards SEALED in cluster metadata.
+     * Mark the (drained and reconciled) shards SEALED in cluster metadata, recording any excluded participants.
      */
-    private static void complete(Set<ShardMetadata> shards)
+    private static void complete(List<SealTargets> alive)
     {
-        if (shards.isEmpty())
+        if (alive.isEmpty())
             return;
 
         Map<String, Set<ShardKey>> keys = new HashMap<>();
-        for (ShardMetadata shard : shards)
-            keys.computeIfAbsent(shard.keyspace, k -> new HashSet<>()).add(new ShardKey(shard.range, shard.sinceEpoch));
-        ClusterMetadataService.instance().commit(new MarkShardsSealed(keys));
+        Map<String, Map<ShardKey, Participants>> excluded = new HashMap<>();
+        for (SealTargets target : alive)
+        {
+            ShardKey key = new ShardKey(target.shard.range, target.shard.sinceEpoch);
+            keys.computeIfAbsent(target.shard.keyspace, k -> new HashSet<>()).add(key);
+            if (!target.excluded.asSet().isEmpty())
+                excluded.computeIfAbsent(target.shard.keyspace, k -> new HashMap<>()).put(key, target.excluded);
+        }
+        ClusterMetadataService.instance().commit(new MarkShardsSealed(keys, excluded));
     }
 
     public static final class AwaitEpoch
@@ -1229,16 +1337,29 @@ public final class SealingCoordinator
         };
     }
 
-    private static List<InetAddressAndPort> toEndpoints(Participants participants, @Nullable NodeId withoutNode)
+    private static Set<NodeId> excludedParticipants(ClusterMetadata metadata, ShardMetadata shard)
     {
-        ClusterMetadata metadata = ClusterMetadata.current();
-        List<InetAddressAndPort> endpoints = new ArrayList<>(participants.size());
-        for (int i = 0, size = participants.size(); i < size; i++)
+        if (!RangeExclusions.hasExclusions(metadata, shard.keyspace))
+            return Collections.emptySet();
+
+        Set<NodeId> excluded = new HashSet<>();
+        for (int i = 0, size = shard.participants.size(); i < size; i++)
         {
-            NodeId nodeId = new NodeId(participants.get(i));
-            if (!nodeId.equals(withoutNode))
-                endpoints.add(metadata.directory.endpoint(nodeId));
+            NodeId nodeId = new NodeId(shard.participants.get(i));
+            if (RangeExclusions.isExcluded(metadata, shard.keyspace, shard.range, nodeId))
+                excluded.add(nodeId);
         }
-        return endpoints;
+        return excluded;
+    }
+
+    private static Participants asParticipants(Set<NodeId> nodes)
+    {
+        if (nodes.isEmpty())
+            return Participants.EMPTY;
+
+        List<Integer> ids = new ArrayList<>(nodes.size());
+        for (NodeId nodeId : nodes)
+            ids.add(nodeId.id());
+        return new Participants(ids);
     }
 }

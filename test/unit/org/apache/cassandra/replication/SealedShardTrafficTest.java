@@ -53,6 +53,7 @@ import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -559,6 +560,34 @@ public class SealedShardTrafficTest
                    shard.participants.asSet().contains(OTHER_PARTICIPANT));
         assertTrue("nothing in a partially sealed shard may be durably reconciled while it is outstanding",
                    durablyReconciledIsEmpty(shard));
+    }
+
+    @Test
+    public void aRetriedSealDoesNotDieOnAParticipantThatAlreadyCompleted()
+    {
+        Shard shard = twoParticipantShard();
+        shard.markSealing();
+        shard.markSealed();
+        assertTrue(shard.isSealed());
+
+        shard.markSealing(); // the retry's initiate phase, arriving at a participant that is already done
+
+        assertSame("re-initiating a sealed shard must not transition it backwards", Shard.State.SEALED, shard.state());
+    }
+
+    @Test
+    public void aRetriedSealDoesNotDowngradeAFullSealToPartial()
+    {
+        Shard shard = twoParticipantShard();
+        shard.markSealing();
+        shard.markSealed();
+        assertFalse(shard.isPartiallySealed());
+
+        shard.markSealed(new Participants(Collections.singletonList(OTHER_PARTICIPANT)));
+
+        assertFalse("a full seal must not become partial because a later attempt excluded a participant",
+                    shard.isPartiallySealed());
+        assertTrue(shard.excludedFromSeal().asSet().isEmpty());
     }
 
     private static boolean durablyReconciledIsEmpty(Shard shard)

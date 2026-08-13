@@ -18,7 +18,9 @@
 
 package org.apache.cassandra.tcm.transformations;
 
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -42,6 +44,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.replication.MutationJournal;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
+import org.apache.cassandra.replication.Participants;
 import org.apache.cassandra.replication.ShardState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -215,6 +218,74 @@ public class MarkShardsSealedTest
         ClusterMetadata before = startJoin();
         MarkShardsSealed mark = new MarkShardsSealed(ImmutableMap.of(ks, keysIn(shards(before), ShardState.SEALING),
                                                                      "other_ks", ImmutableSet.of(new ShardKey(new Range<>(token(0), token(Long.MIN_VALUE)), 7))));
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            MarkShardsSealed.serializer.serialize(mark, out, NodeVersion.CURRENT_METADATA_VERSION);
+            assertEquals(MarkShardsSealed.serializer.serializedSize(mark, NodeVersion.CURRENT_METADATA_VERSION), out.getLength());
+            try (DataInputBuffer in = new DataInputBuffer(out.toByteArray()))
+            {
+                assertEquals(mark, MarkShardsSealed.serializer.deserialize(in, NodeVersion.CURRENT_METADATA_VERSION));
+                assertEquals(0, in.available());
+            }
+        }
+    }
+
+    @Test
+    public void marksSealingShardsSealedWithExcludedParticipants() throws Exception
+    {
+        ClusterMetadata before = startJoin();
+        Map<ShardKey, ShardValue> prior = shards(before);
+        Set<ShardKey> sealing = keysIn(prior, ShardState.SEALING);
+        assertFalse(sealing.isEmpty());
+
+        ShardKey target = sealing.iterator().next();
+        int excludedId = prior.get(target).participants.asSet().iterator().next();
+        Participants excluded = new Participants(List.of(excludedId));
+
+        ClusterMetadata withExclusion = before.transformer()
+                                              .with(before.rangeExclusions.with(before.nextEpoch(), new NodeId(excludedId), ks, Collections.singletonList(target.range)))
+                                              .build().metadata;
+
+        MarkShardsSealed mark = new MarkShardsSealed(ImmutableMap.of(ks, sealing),
+                                                     ImmutableMap.of(ks, ImmutableMap.of(target, excluded)));
+        Transformation.Result result = mark.execute(withExclusion);
+        assertTrue(result.isSuccess());
+
+        Map<ShardKey, ShardValue> current = shards(result.success().metadata);
+        for (ShardKey key : sealing)
+        {
+            ShardValue sealed = current.get(key);
+            assertEquals(ShardState.SEALED, sealed.state);
+            assertEquals(key.equals(target) ? excluded : Participants.EMPTY, sealed.excluded);
+        }
+    }
+
+    @Test
+    public void rejectsExcludedParticipantNotInRangeExclusions() throws Exception
+    {
+        ClusterMetadata before = startJoin();
+        Map<ShardKey, ShardValue> prior = shards(before);
+        ShardKey target = keysIn(prior, ShardState.SEALING).iterator().next();
+        int participantId = prior.get(target).participants.asSet().iterator().next();
+
+        MarkShardsSealed mark = new MarkShardsSealed(ImmutableMap.of(ks, ImmutableSet.of(target)),
+                                                     ImmutableMap.of(ks, ImmutableMap.of(target, new Participants(List.of(participantId)))));
+        Transformation.Result result = mark.execute(before);
+        assertFalse("MarkShardsSealed should be rejected when excluded participant is not in rangeExclusions", result.isSuccess());
+    }
+
+    @Test
+    public void serializationRoundTripWithExcluded() throws Exception
+    {
+        ShardKey k1 = new ShardKey(new Range<>(token(-100), token(0)), 3);
+        ShardKey k2 = new ShardKey(new Range<>(token(0), token(100)), 5);
+        ShardKey k3 = new ShardKey(new Range<>(token(100), token(200)), 7);
+
+        MarkShardsSealed mark = new MarkShardsSealed(
+            ImmutableMap.of("ks1", ImmutableSet.of(k1, k2), "ks2", ImmutableSet.of(k3)),
+            ImmutableMap.of("ks1", ImmutableMap.of(k1, new Participants(List.of(1)),
+                                                   k2, new Participants(List.of(2, 3)))));
+
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             MarkShardsSealed.serializer.serialize(mark, out, NodeVersion.CURRENT_METADATA_VERSION);

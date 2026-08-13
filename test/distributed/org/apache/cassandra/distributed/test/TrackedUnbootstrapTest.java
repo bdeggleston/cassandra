@@ -19,6 +19,7 @@ package org.apache.cassandra.distributed.test;
 
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -38,6 +39,7 @@ import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.replication.Shard;
 import org.apache.cassandra.replication.Version;
@@ -48,6 +50,7 @@ import org.apache.cassandra.tcm.membership.NodeState;
 import static java.lang.String.format;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.test.tracking.ExclusionTestHelper.excludeWholeRing;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -72,6 +75,12 @@ public class TrackedUnbootstrapTest extends TestBaseImpl
     private static final int NODES               = 7;
     private static final int RF                  = 3;
     private static final int DECOMMISSION_TARGET = 4; // a node in the middle of the ring
+    private static final int EXCLUDED_NEIGHBOUR   = 5;
+
+    private static final int[] SEAL_VERBS = {
+        Verb.MT_AWAIT_EPOCH_REQ.id, Verb.MT_DRAIN_REQ.id,
+        Verb.MT_RECONCILE_CAPTURE_REQ.id, Verb.MT_RECONCILE_POLL_REQ.id
+    };
 
     @BeforeClass
     public static void setupClusterSafeVersion()
@@ -157,7 +166,6 @@ public class TrackedUnbootstrapTest extends TestBaseImpl
 
             cluster.get(DECOMMISSION_TARGET).nodetoolResult("decommission", "--force").asserts().success();
 
-            // Stop background writes and surface any failure.
             done.set(true);
             writer.join();
             if (bgError.get() != null)
@@ -198,6 +206,83 @@ public class TrackedUnbootstrapTest extends TestBaseImpl
             // Data is fully preserved across the decommission, read back at QUORUM through a surviving node.
             assertAllRows(cluster.coordinator(1), expected);
         }
+    }
+
+    @Test
+    public void decommissionSealsAroundAnExcludedParticipant() throws Throwable
+    {
+        try (Cluster cluster = builder().withNodes(NODES)
+                                        .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(NODES, 1))
+                                        .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(NODES, "dc0", "rack0"))
+                                        .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                                    .set("num_tokens", 1))
+                                        .start())
+        {
+            cluster.schemaChange(format("CREATE KEYSPACE %s WITH replication = {'class':'SimpleStrategy','replication_factor':%d} AND replication_type='tracked'",
+                                        KEYSPACE, RF));
+            cluster.schemaChange(format("CREATE TABLE %s.%s (pk int PRIMARY KEY, v int)", KEYSPACE, TABLE));
+
+            for (int n = 1; n <= NODES; n++)
+                ClusterUtils.awaitRingHealthy(cluster.get(n));
+
+            Map<Integer, Integer> expected = new ConcurrentHashMap<>();
+            for (int i = 0; i < 200; i++)
+            {
+                cluster.coordinator(1).execute(format("INSERT INTO %s.%s (pk, v) VALUES (?, ?)", KEYSPACE, TABLE),
+                                               ConsistencyLevel.QUORUM, i, i);
+                expected.put(i, i);
+            }
+            cluster.forEach(node -> node.flush(KEYSPACE));
+
+            int excludedNodeId = nodeIdOf(cluster, EXCLUDED_NEIGHBOUR);
+            excludeWholeRing(cluster, KEYSPACE, EXCLUDED_NEIGHBOUR);
+            for (int verb : SEAL_VERBS)
+                cluster.filters().verbs(verb).to(EXCLUDED_NEIGHBOUR).drop();
+
+            cluster.get(DECOMMISSION_TARGET).nodetoolResult("decommission", "--force").asserts().success();
+
+            assertNoSealFailureLogged(cluster);
+            assertTrue("the decommission's seal should have recorded the excluded participant, since with a null "
+                       + "withoutNode the exclusion map is the only thing that lets it proceed without one",
+                       partialSealsExcluding(cluster, excludedNodeId) > 0);
+
+            assertAllRows(cluster.coordinator(1), expected);
+        }
+    }
+
+    private static void assertNoSealFailureLogged(Cluster cluster)
+    {
+        for (int n = 1; n <= NODES; n++)
+        {
+            List<String> failures = cluster.get(n).logs().grep("Failed to seal").getResult();
+            assertTrue(format("node%d logged a seal failure, so the excluded participant was awaited rather than "
+                              + "skipped: %s", n, failures),
+                       failures.isEmpty());
+        }
+    }
+
+    private static int partialSealsExcluding(Cluster cluster, int nodeId)
+    {
+        int total = 0;
+        for (int n = 1; n <= NODES; n++)
+        {
+            if (n == EXCLUDED_NEIGHBOUR || n == DECOMMISSION_TARGET)
+                continue;
+            total += cluster.get(n).callOnInstance(() -> {
+                int count = 0;
+                for (Shard shard : MutationTrackingService.instance().getShards())
+                    if (shard.keyspace.equals(KEYSPACE) && shard.isPartiallySealed()
+                        && shard.excludedFromSeal().asSet().contains(nodeId))
+                        count++;
+                return count;
+            });
+        }
+        return total;
+    }
+
+    private static int nodeIdOf(Cluster cluster, int node)
+    {
+        return cluster.get(node).callOnInstance(() -> ClusterMetadata.current().myNodeId().id());
     }
 
     private static void assertAllRows(ICoordinator coordinator, Map<Integer, Integer> expected)
