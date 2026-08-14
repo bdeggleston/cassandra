@@ -826,7 +826,21 @@ public class ClusterMetadata
                 directory = directory.withLastModified(epoch);
 
                 for (NodeId peer : Sets.difference(base.directory.peerIds(), directory.peerIds()))
+                {
                     accordFastPath = accordFastPath.withoutNode(peer);
+                    rangeExclusions = rangeExclusions.without(epoch, peer);
+                    mutationTrackingShards = mutationTrackingShards.withoutExcluded(peer.id());
+                }
+
+                // Clear range and partial-seal exclusions for nodes that have left the ring.
+                for (NodeId peer : directory.peerIds())
+                {
+                    if (directory.peerState(peer) == NodeState.LEFT && base.directory.peerState(peer) != NodeState.LEFT)
+                    {
+                        rangeExclusions = rangeExclusions.without(epoch, peer);
+                        mutationTrackingShards = mutationTrackingShards.withoutExcluded(peer.id());
+                    }
+                }
             }
 
             if (tokenMap != base.tokenMap)

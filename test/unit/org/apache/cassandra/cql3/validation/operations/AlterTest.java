@@ -292,9 +292,15 @@ public class AlterTest extends CQLTester
         assertEquals(512, cfs.metadata().params.maxIndexInterval);
     }
 
-    /**
-     * Migrated from cql_tests.py:TestCQL.create_alter_options_test()
-     */
+    /** An untracked keyspace can alter its replication factor. */
+    @Test
+    public void testCanAlterReplicationFactorOfUntrackedKeyspace() throws Throwable
+    {
+        String ks = createKeyspace("CREATE KEYSPACE %s WITH replication={ 'class' : 'SimpleStrategy', " +
+                                   "'replication_factor' : 1 }");
+        schemaChange("ALTER KEYSPACE " + ks + " WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 2 }");
+    }
+
     @Test
     public void testCreateAlterKeyspaces() throws Throwable
     {

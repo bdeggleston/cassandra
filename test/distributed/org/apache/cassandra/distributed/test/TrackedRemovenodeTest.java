@@ -39,6 +39,7 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.replication.Shard;
 import org.apache.cassandra.replication.Version;
@@ -47,8 +48,10 @@ import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 
 import static java.lang.String.format;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.test.tracking.ExclusionTestHelper.excludeWholeRing;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -87,6 +90,11 @@ public class TrackedRemovenodeTest extends TestBaseImpl
     {
         CassandraRelevantProperties.MT_CLUSTER_SAFE_VERSION.reset();
     }
+
+    private static final int[] SEAL_VERBS = {
+        Verb.MT_AWAIT_EPOCH_REQ.id, Verb.MT_DRAIN_REQ.id,
+        Verb.MT_RECONCILE_CAPTURE_REQ.id, Verb.MT_RECONCILE_POLL_REQ.id
+    };
 
     @Test
     public void removeNodeSealsObsoletedShards() throws Throwable
@@ -171,7 +179,6 @@ public class TrackedRemovenodeTest extends TestBaseImpl
             // UnbootstrapAndLeave sequence -- including the FINISH_LEAVE shard sealing -- completes.
             cluster.get(1).nodetoolResult("removenode", victimNodeId, "--force").asserts().success();
 
-            // Stop background writes and surface any failure.
             done.set(true);
             writer.join();
             if (bgError.get() != null)
@@ -183,6 +190,86 @@ public class TrackedRemovenodeTest extends TestBaseImpl
             // All baseline + concurrent writes are preserved, read back at QUORUM through surviving nodes.
             assertAllRows(cluster.coordinator(1), expected);
             assertAllRows(cluster.coordinator(2), expected);
+        }
+    }
+
+    @Test
+    public void removalCompletesAPartialSeal() throws Throwable
+    {
+        try (Cluster cluster = builder().withNodes(NODES)
+                                        .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(NODES, 1))
+                                        .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(NODES, "dc0", "rack0"))
+                                        .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                                    .set("num_tokens", 1))
+                                        .start())
+        {
+            cluster.schemaChange(format("CREATE KEYSPACE %s WITH replication = {'class':'SimpleStrategy','replication_factor':%d} AND replication_type='tracked'",
+                                        KEYSPACE, RF));
+            cluster.schemaChange(format("CREATE TABLE %s.%s (pk int PRIMARY KEY, v int)", KEYSPACE, TABLE));
+
+            for (int n = 1; n <= NODES; n++)
+                ClusterUtils.awaitRingHealthy(cluster.get(n));
+
+            Map<Integer, Integer> expected = new ConcurrentHashMap<>();
+            for (int i = 0; i < 200; i++)
+            {
+                cluster.coordinator(1).execute(format("INSERT INTO %s.%s (pk, v) VALUES (?, ?)", KEYSPACE, TABLE),
+                                               ConsistencyLevel.QUORUM, i, i);
+                expected.put(i, i);
+            }
+            cluster.forEach(node -> node.flush(KEYSPACE));
+
+            IInvokableInstance victim = cluster.get(REMOVE_TARGET);
+            int victimNodeIdInt = victim.callOnInstance(() -> ClusterMetadata.current().myNodeId().id());
+            String victimNodeId = victim.callOnInstance(() -> ClusterMetadata.current().myNodeId().toUUID().toString());
+
+            excludeWholeRing(cluster, KEYSPACE, REMOVE_TARGET);
+            for (int verb : SEAL_VERBS)
+                cluster.filters().verbs(verb).to(REMOVE_TARGET).drop();
+            victim.shutdown().get();
+
+            cluster.get(1).nodetoolResult("removenode", victimNodeId, "--force").asserts().success();
+
+            for (int n = 1; n <= NODES; n++)
+            {
+                if (n == REMOVE_TARGET)
+                    continue;
+                cluster.get(n).runOnInstance(() -> {
+                    ClusterMetadata cm = ClusterMetadata.current();
+                    assertTrue("a removed node must hold no exclusions, or it pins retention forever",
+                               cm.rangeExclusions.forNode(new NodeId(victimNodeIdInt)).isEmpty());
+                });
+            }
+
+            awaitNoShardExcludes(cluster, victimNodeIdInt);
+
+            assertAllRows(cluster.coordinator(1), expected);
+        }
+    }
+
+    private static void awaitNoShardExcludes(Cluster cluster, int nodeId) throws InterruptedException
+    {
+        long deadline = System.nanoTime() + MINUTES.toNanos(2);
+        while (true)
+        {
+            int outstanding = 0;
+            for (int n = 1; n <= NODES; n++)
+            {
+                if (n == REMOVE_TARGET)
+                    continue;
+                outstanding += cluster.get(n).callOnInstance(() -> {
+                    int count = 0;
+                    for (Shard shard : MutationTrackingService.instance().getShards())
+                        if (shard.keyspace.equals(KEYSPACE) && shard.excludedFromSeal().asSet().contains(nodeId))
+                            count++;
+                    return count;
+                });
+            }
+            if (outstanding == 0)
+                return;
+            if (System.nanoTime() >= deadline)
+                throw new AssertionError(outstanding + " shard(s) still waiting on removed node" + nodeId);
+            Thread.sleep(500);
         }
     }
 

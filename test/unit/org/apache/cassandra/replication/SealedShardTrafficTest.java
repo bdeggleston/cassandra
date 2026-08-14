@@ -21,6 +21,7 @@ package org.apache.cassandra.replication;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -588,6 +589,43 @@ public class SealedShardTrafficTest
         assertFalse("a full seal must not become partial because a later attempt excluded a participant",
                     shard.isPartiallySealed());
         assertTrue(shard.excludedFromSeal().asSet().isEmpty());
+    }
+
+    @Test
+    public void reconcileClearsASealExclusionTheMapNoLongerRecords()
+    {
+        MutationTrackingService service = serviceWithOneShard();
+        Shard shard = onlyShard(service);
+        partiallySeal(shard, OTHER_PARTICIPANT);
+
+        service.reconcileSealExclusions(null, ClusterMetadata.current());
+
+        assertFalse("nothing records this participant as excluded, so the debt is settled",
+                    shard.isPartiallySealed());
+        assertTrue("the shard stays sealed - completing a partial seal empties the set rather than transitioning",
+                   shard.isSealed());
+    }
+
+    @Test
+    public void reconcileKeepsAParticipantTheMapStillExcludes()
+    {
+        MutationTrackingService service = serviceWithOneShard();
+        Shard shard = onlyShard(service);
+        int stillExcluded = ClusterMetadata.current().myNodeId().id();
+
+        withLocalExclusion(range("a", "z"), () -> {
+            shard.markSealing();
+            shard.markSealed(new Participants(Arrays.asList(stillExcluded, OTHER_PARTICIPANT)));
+            assertTrue(shard.isPartiallySealed());
+
+            service.reconcileSealExclusions(null, ClusterMetadata.current());
+
+            assertTrue("a participant cluster metadata still excludes must stay outstanding",
+                       shard.excludedFromSeal().asSet().contains(stillExcluded));
+            assertFalse("while the one it no longer excludes is cleared, which also proves reconcile ran",
+                        shard.excludedFromSeal().asSet().contains(OTHER_PARTICIPANT));
+            assertTrue(shard.isPartiallySealed());
+        });
     }
 
     private static boolean durablyReconciledIsEmpty(Shard shard)
