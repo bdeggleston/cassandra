@@ -51,7 +51,7 @@ public enum Version
     V1(1, MessagingService.VERSION_61, org.apache.cassandra.tcm.serialization.Version.V9),
     V2(2, MessagingService.VERSION_61, org.apache.cassandra.tcm.serialization.Version.V10);
 
-    static final Version CURRENT = V2;
+    public static final Version CURRENT = V2;
 
     private static final Version[] versionMap;
     static

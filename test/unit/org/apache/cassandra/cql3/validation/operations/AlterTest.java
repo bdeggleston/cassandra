@@ -265,8 +265,6 @@ public class AlterTest extends CQLTester
                              "ALTER TABLE %s RENAME c3 to v99");
     }
 
-
-
     @Test
     public void testChangeStrategyWithUnquotedAgrument() throws Throwable
     {
@@ -642,7 +640,6 @@ public class AlterTest extends CQLTester
         assertSchemaOption("memtable", "test_shortname");
 
         testMemtableConfig("default", MemtableParams.DEFAULT.factory(), defaultClass);
-
 
         assertAlterTableThrowsException(ConfigurationException.class,
                                         "The 'class_name' option must be specified.",

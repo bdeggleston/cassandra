@@ -40,6 +40,7 @@ import org.apache.cassandra.locator.EndpointSnitchInfoMBean;
 import org.apache.cassandra.locator.SnitchAdapter;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.replication.MutationTrackingService;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.AsyncProfilerService;
 import org.apache.cassandra.service.CacheService;
@@ -89,6 +90,7 @@ public class InternalNodeProbe extends NodeProbe
         gossProxy = Gossiper.instance;
         bmProxy = BatchlogManager.instance;
         arsProxy = ActiveRepairService.instance();
+        mutationTrackingProxy = MutationTrackingService.isEnabled() ? MutationTrackingService.instance() : null;
         memProxy = ManagementFactory.getMemoryMXBean();
         runtimeProxy = ManagementFactory.getRuntimeMXBean();
         asyncProfilerProxy = AsyncProfilerService.instance();

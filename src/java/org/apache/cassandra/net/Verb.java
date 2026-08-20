@@ -90,6 +90,7 @@ import org.apache.cassandra.replication.SealingCoordinator.ReconcilePoll;
 import org.apache.cassandra.replication.TransferFailedRequest;
 import org.apache.cassandra.replication.TransferFailedResponse;
 import org.apache.cassandra.replication.TransferTrackingService;
+import org.apache.cassandra.replication.recovery.RecoveryInfo;
 import org.apache.cassandra.schema.SchemaMutationsSerializer;
 import org.apache.cassandra.schema.SchemaPullVerbHandler;
 import org.apache.cassandra.schema.SchemaPushVerbHandler;
@@ -395,6 +396,8 @@ public enum Verb
     MT_RECONCILE_CAPTURE_REQ (925, P2, shardSealingTimeout,      ANTI_ENTROPY,     () -> mtEmbedded(ReconcileCapture.requestSerializer),      () -> ReconcileCapture.verbHandler,        MT_RECONCILE_CAPTURE_RSP),
     MT_RECONCILE_POLL_RSP    (926, P2, shardSealingTimeout,      REQUEST_RESPONSE, () -> mtEmbedded(ReconcilePoll.responseSerializer),        RESPONSE_HANDLER                                                   ),
     MT_RECONCILE_POLL_REQ    (927, P2, shardSealingTimeout,      ANTI_ENTROPY,     () -> mtEmbedded(ReconcilePoll.requestSerializer),         () -> ReconcilePoll.verbHandler,           MT_RECONCILE_POLL_RSP   ),
+    MT_RECOVERY_INFO_RSP     (928, P2, rpcTimeout,               REQUEST_RESPONSE, () -> mtEmbedded(RecoveryInfo.serializer),                 RESPONSE_HANDLER                                                   ),
+    MT_RECOVERY_INFO_REQ     (929, P2, rpcTimeout,               ANTI_ENTROPY,     () -> mtEmbedded(RecoveryInfo.Request.serializer),         () -> RecoveryInfo.verbHandler,            MT_RECOVERY_INFO_RSP    ),
 
     // accord
     ACCORD_SIMPLE_RSP               (119, P2, writeTimeout, IMMEDIATE,          () -> accordEmbedded(EnumSerializer.simpleReply),           AccordService::responseHandlerOrNoop                                           ),

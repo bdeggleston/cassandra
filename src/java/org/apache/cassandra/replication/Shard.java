@@ -21,7 +21,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -552,6 +551,74 @@ public class Shard
                 builder.add(witnessed);
         }
         return builder.build();
+    }
+
+    int collectMissing(Log2OffsetsMap<?> sealedSet, Consumer<Offsets.Immutable> into)
+    {
+        int missing = 0;
+        for (Offsets target : sealedSet.offsets())
+        {
+            CoordinatorLog log = logs.get(target.logId().asLong());
+            Offsets.Immutable local = log == null ? null : log.collectReplicatedOffsets(false);
+            Offsets.Immutable shortfall = local == null ? Offsets.Immutable.copy(target)
+                                                       : Offsets.Immutable.difference(target, local);
+            if (!shortfall.isEmpty())
+            {
+                into.accept(shortfall);
+                missing += shortfall.offsetCount();
+            }
+        }
+        return missing;
+    }
+
+    int collectExtras(Log2OffsetsMap<?> sealedSet, Consumer<Offsets.Immutable> into)
+    {
+        int extra = 0;
+        for (CoordinatorLog log : logs.values())
+        {
+            Offsets.Immutable local = log.collectReplicatedOffsets(false);
+            if (local == null || local.isEmpty())
+                continue;
+
+            Offsets sealedForLog = null;
+            for (Offsets candidate : sealedSet.offsets())
+            {
+                if (candidate.logId().asLong() == log.logId.asLong())
+                {
+                    sealedForLog = candidate;
+                    break;
+                }
+            }
+
+            Offsets.Immutable surplus = sealedForLog == null ? Offsets.Immutable.copy(local)
+                                                             : Offsets.Immutable.difference(local, sealedForLog);
+            if (!surplus.isEmpty())
+            {
+                into.accept(surplus);
+                extra += surplus.offsetCount();
+            }
+        }
+        return extra;
+    }
+
+    int unwitnessedMutationCount(Log2OffsetsMap<?> offsets)
+    {
+        int count = 0;
+        for (Offsets target : offsets.offsets())
+        {
+            CoordinatorLog log = logs.get(target.logId().asLong());
+            if (log == null)
+            {
+                count += target.offsetCount();
+                continue;
+            }
+            Offsets.Immutable local = log.collectReplicatedOffsets(false);
+            if (local == null)
+                count += target.offsetCount();
+            else
+                count += Offsets.Immutable.difference(target, local).offsetCount();
+        }
+        return count;
     }
 
     /**

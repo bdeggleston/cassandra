@@ -26,6 +26,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -181,6 +182,7 @@ public interface PushMutationRequest
             if (!MutationTrackingService.instance().acceptsPushedMutation(message.payload.mutation))
             {
                 Tracing.trace("Discarding pushed mutation from {} for a sealed shard", message.from());
+                MessagingService.instance().respondWithFailure(RequestFailureReason.COORDINATOR_BEHIND, message);
                 return;
             }
             try
@@ -189,7 +191,7 @@ public interface PushMutationRequest
             }
             catch (WriteTimeoutException wto)
             {
-                failed();
+                failed(message, wto);
             }
         }
 
@@ -197,7 +199,8 @@ public interface PushMutationRequest
         {
             Message<NoPayload> response = message.emptyResponse();
             InetAddressAndPort respondTo = message.respondTo();
-            message.payload.mutation.applyFuture().addCallback(o -> respond(response, respondTo), wto -> failed());
+            message.payload.mutation.applyFuture().addCallback(o -> respond(response, respondTo),
+                                                               t -> failed(message, t));
         }
 
         private void respond(Message<NoPayload> response, InetAddressAndPort respondTo)
@@ -207,9 +210,15 @@ public interface PushMutationRequest
             MessagingService.instance().send(response, respondTo);
         }
 
-        private void failed()
+        private void failed(Message<Materialized> message, Throwable t)
         {
-            Tracing.trace("Payload application resulted in WriteTimeout, not replying");
+            if (t instanceof WriteTimeoutException)
+            {
+                Tracing.trace("Payload application resulted in WriteTimeout, not replying");
+                return;
+            }
+            Tracing.trace("Payload application failed: {}", t.getMessage());
+            MessagingService.instance().respondWithFailure(RequestFailureReason.forException(t), message);
         }
     };
 }

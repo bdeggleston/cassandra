@@ -46,6 +46,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.RequestCallbackWithFailure;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.replication.ActiveLogReconciler.Priority;
 import org.apache.cassandra.replication.MutationId;
 import org.apache.cassandra.replication.MutationIdAndShardEpoch;
 import org.apache.cassandra.replication.MutationTrackingService;
@@ -417,7 +418,7 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
             logger.trace("{} {} from {}", commit, reason, from);
 
         if (isTracked())
-            MutationTrackingService.instance().retryFailedWrite(commit.mutation.id(), from, reason);
+            MutationTrackingService.instance().retryFailedWrite(commit.mutation.id(), from, reason, Priority.REGULAR);
 
         response(false, from);
         Replica replica = replicas.lookup(from);
@@ -473,7 +474,7 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
             if (response != null)
                 MutationTrackingService.instance().receivedWriteResponse(commit.mutation.id(), from);
             else
-                MutationTrackingService.instance().retryFailedWrite(commit.mutation.id(), from, RequestFailure.UNKNOWN);
+                MutationTrackingService.instance().retryFailedWrite(commit.mutation.id(), from, RequestFailure.UNKNOWN, Priority.REGULAR);
         }
 
         response(response != null, from);

@@ -528,6 +528,13 @@ final class Flusher<K, V>
         haveWork.release(1);
     }
 
+    void syncBlocking()
+    {
+        long requestTime = clock.now();
+        requestExtraFlush();
+        awaitFsyncAt(requestTime, journal.metrics.waitingOnFlush.time());
+    }
+
     private void awaitFsyncAt(long flushTime, Timer.Context context)
     {
         do

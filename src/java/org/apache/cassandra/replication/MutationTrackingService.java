@@ -66,6 +66,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.RequestFailure;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.UnknownShardException;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -78,6 +79,9 @@ import org.apache.cassandra.repair.SyncTask;
 import org.apache.cassandra.repair.SyncTasks;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
+import org.apache.cassandra.replication.recovery.RangeRecovery;
+import org.apache.cassandra.replication.recovery.RecoveryInfo;
+import org.apache.cassandra.replication.recovery.RecoveryPlan;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
@@ -320,6 +324,80 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         return Version.getClusterSafeVersion().version();
     }
 
+    @Override
+    public void setMutationTrackingRecoveryFetchChunkSize(int ids)
+    {
+        if (ids < 1)
+            throw new IllegalArgumentException("Recovery fetch chunk size must be at least 1, got " + ids);
+
+        logger.info("Setting mutation tracking recovery fetch chunk size from {} to {}", config.recovery_fetch_block_size, ids);
+        config.recovery_fetch_block_size = ids;
+    }
+
+    @Override
+    public int getMutationTrackingRecoveryFetchChunkSize()
+    {
+        return config.recovery_fetch_block_size;
+    }
+
+    @Override
+    public void setMutationTrackingRecoveryConcurrentFetches(int fetches)
+    {
+        if (fetches < 1)
+            throw new IllegalArgumentException("Recovery concurrent fetches must be at least 1, got " + fetches);
+
+        logger.info("Setting mutation tracking recovery concurrent fetches from {} to {}",
+                    config.recovery_concurrent_blocks_per_peer, fetches);
+        config.recovery_concurrent_blocks_per_peer = fetches;
+    }
+
+    @Override
+    public int getMutationTrackingRecoveryConcurrentFetches()
+    {
+        return config.recovery_concurrent_blocks_per_peer;
+    }
+
+    @Override
+    public void setMutationTrackingRecoveryFetchTimeoutMilliseconds(long timeoutMilliseconds)
+    {
+        if (timeoutMilliseconds < 1)
+            throw new IllegalArgumentException("Recovery fetch timeout must be at least 1ms, got " + timeoutMilliseconds + "ms");
+
+        DurationSpec.LongMillisecondsBound timeout =
+            new DurationSpec.LongMillisecondsBound(timeoutMilliseconds, TimeUnit.MILLISECONDS);
+        logger.info("Setting mutation tracking recovery fetch timeout from {} to {}", config.recovery_fetch_timeout, timeout);
+        config.recovery_fetch_timeout = timeout;
+    }
+
+    @Override
+    public long getMutationTrackingRecoveryFetchTimeoutMilliseconds()
+    {
+        return config.recovery_fetch_timeout.toMilliseconds();
+    }
+
+    @Override
+    public List<String> recoverExcludedRanges(String keyspace, String startToken, String endToken)
+    {
+        String ks = (keyspace == null || keyspace.isEmpty()) ? null : keyspace;
+        boolean hasStart = startToken != null && !startToken.isEmpty();
+        boolean hasEnd = endToken != null && !endToken.isEmpty();
+        if (hasStart != hasEnd)
+            throw new IllegalArgumentException("Both start token and end token must be specified when filtering by range");
+
+        Collection<Range<Token>> ranges = null;
+        if (hasStart)
+        {
+            Token.TokenFactory factory = ClusterMetadata.current().partitioner.getTokenFactory();
+            ranges = List.of(new Range<>(factory.fromString(startToken), factory.fromString(endToken)));
+        }
+
+        List<RecoveryPlan.Result> passes = RangeRecovery.recover(ks, ranges);
+        List<String> results = new ArrayList<>(passes.size());
+        for (RecoveryPlan.Result pass : passes)
+            results.add((pass.isComplete() ? "COMPLETE: " : "INCOMPLETE: ") + pass);
+        return results;
+    }
+
     public void pauseOffsetBroadcast(boolean pause)
     {
         offsetsBroadcaster.pauseOffsetBroadcast(pause);
@@ -419,11 +497,16 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         }
     }
 
-    public void retryFailedWrite(ShortMutationId mutationId, InetAddressAndPort onHost, RequestFailure reason)
+    public void retryFailedWrite(ShortMutationId mutationId, InetAddressAndPort onHost, RequestFailure reason, ActiveLogReconciler.Priority priority)
     {
         Preconditions.checkArgument(!mutationId.isNone());
+        if (reason != null && reason.reason == RequestFailureReason.COORDINATOR_BEHIND)
+        {
+            logger.debug("Not retrying mutation {} to {}: {}", mutationId, onHost, reason);
+            return;
+        }
 //        outgoingMutations.writeFailed(mutationId, reason, onHost);
-        activeReconciler.schedule(mutationId, onHost, ActiveLogReconciler.Priority.REGULAR);
+        activeReconciler.schedule(mutationId, onHost, priority);
     }
 
     public void retryFailedTransfer(CoordinatedTransfer transfer, InetAddressAndPort onHost, Throwable cause)
@@ -731,6 +814,16 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
         return incomingMutations.subscribe(mutationId, callback);
     }
 
+    public void registerPersistentMutationListener(IncomingMutations.PersistentListener listener)
+    {
+        incomingMutations.addPersistentListener(listener);
+    }
+
+    public void unregisterPersistentMutationListener(IncomingMutations.PersistentListener listener)
+    {
+        incomingMutations.removePersistentListener(listener);
+    }
+
     /**
      * Register a sync coordinator to be notified when offset updates arrive.
      */
@@ -841,18 +934,28 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
             throw new IllegalArgumentException("Cannot activate transfer for stream operation " + request.operation);
         }
 
-        if (pending != null)
-            committed = pending.activate(request, bounds);
-
         shardLock.readLock().lock();
         try
         {
+            Shard shard = null;
+            KeyspaceShards shards = keyspaceShards.get(keyspace);
+            if (shards != null)
+            {
+                shard = request.sinceEpoch == null
+                      ? shards.lookUpForActivation(request.range) // V1 compatibility
+                      : shards.lookUpForActivation(request.range, request.sinceEpoch);
+                if (shard.isLocallySealed())
+                    throw new CoordinatorBehindException(format("Cannot activate %s on sealed shard %s in keyspace %s",
+                                                                request.transferId, shard, keyspace));
+            }
+
+            if (pending != null)
+                committed = pending.activate(request, bounds);
+
             if (committed)
             {
-                KeyspaceShards shards = keyspaceShards.get(keyspace);
-                Shard shard = request.sinceEpoch == null
-                            ? shards.lookUpForActivation(request.range) // V1 compatibility
-                            : shards.lookUpForActivation(request.range, request.sinceEpoch);
+                if (shard == null)
+                    throw new UnknownShardException(request.range, keyspace);
                 shard.finishActivation(bounds, request);
             }
         }
@@ -1360,6 +1463,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
 
     void collectDurablyReconciledOffsets(Log2OffsetsMap.Mutable into)
     {
+        // TODO (required): retain sealed logs while any node is excluded for the range so recovery can pull them.
         forEachKeyspace(keyspace -> keyspace.collectDurablyReconciledOffsets(into));
     }
 
@@ -1738,6 +1842,66 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
      * Shard sealing
      */
 
+    public RecoveryInfo recoveryInfoFor(String keyspace, long sinceEpoch, Range<Token> range)
+    {
+        shardLock.readLock().lock();
+        try
+        {
+            KeyspaceShards shards = keyspaceShards.get(keyspace);
+            Shard shard = shards == null ? null : shards.get(range, sinceEpoch);
+            if (shard == null)
+                return RecoveryInfo.unknownShard();
+
+            // Only a locally SEALED shard has a finalized offset set for recovery.
+            return shard.isLocallySealed()
+                   ? RecoveryInfo.sealed(shard.collectLocallyWitnessedOffsets(), shard.excludedFromSeal())
+                   : RecoveryInfo.unsealedShard();
+        }
+        finally
+        {
+            shardLock.readLock().unlock();
+        }
+    }
+
+    @Nullable
+    public ShardDiff diffAgainstSealedSet(ShardMetadata shard, Log2OffsetsMap<?> sealedSet)
+    {
+        shardLock.readLock().lock();
+        try
+        {
+            KeyspaceShards shards = keyspaceShards.get(shard.keyspace);
+            Shard local = shards == null ? null : shards.get(shard.range, shard.sinceEpoch);
+            if (local == null)
+                return null;
+
+            Log2OffsetsMap.Immutable.Builder missing = new Log2OffsetsMap.Immutable.Builder();
+            Log2OffsetsMap.Immutable.Builder extra = new Log2OffsetsMap.Immutable.Builder();
+            return new ShardDiff(local.collectMissing(sealedSet, missing::add), missing.build(),
+                                 local.collectExtras(sealedSet, extra::add), extra.build());
+        }
+        finally
+        {
+            shardLock.readLock().unlock();
+        }
+    }
+
+    public static final class ShardDiff
+    {
+        public final int missingCount;
+        public final Log2OffsetsMap.Immutable missing;
+
+        public final int extraCount;
+        public final Log2OffsetsMap.Immutable extra;
+
+        ShardDiff(int missingCount, Log2OffsetsMap.Immutable missing, int extraCount, Log2OffsetsMap.Immutable extra)
+        {
+            this.missingCount = missingCount;
+            this.missing = missing;
+            this.extraCount = extraCount;
+            this.extra = extra;
+        }
+    }
+
     /**
      * @return whether the obsoleted shard has drained its in-flight local writes
      */
@@ -2084,6 +2248,12 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
     }
 
     @VisibleForTesting
+    ActiveLogReconciler activeReconciler()
+    {
+        return activeReconciler;
+    }
+
+    @VisibleForTesting
     public void reconcileForTesting()
     {
         backgroundReconciler.run();
@@ -2178,6 +2348,7 @@ public class MutationTrackingService implements MutationTrackingServiceMBean
          * Creates a test KeyspaceShards with the given shard ranges.
          * The shards are created with minimal configuration suitable for testing.
          */
+        @VisibleForTesting
         public static KeyspaceShards createTestKeyspaceShards(String keyspace, Set<Range<Token>> shardRanges)
         {
             return createTestKeyspaceShards(null, keyspace, shardRanges);

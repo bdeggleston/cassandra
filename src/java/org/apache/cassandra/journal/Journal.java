@@ -727,6 +727,11 @@ public class Journal<K, V> implements Shutdownable
         return alloc.recordPointer();
     }
 
+    public void syncBlocking()
+    {
+        flusher.syncBlocking();
+    }
+
     /**
      * Asynchronously write a record to the journal. Writes to the journal in the calling thread,
      * but doesn't wait for flush.

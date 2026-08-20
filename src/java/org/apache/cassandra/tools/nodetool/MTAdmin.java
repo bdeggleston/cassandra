@@ -26,14 +26,17 @@ import com.google.common.annotations.VisibleForTesting;
 import org.apache.cassandra.tools.NodeProbe;
 
 import picocli.CommandLine.Command;
+import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static org.apache.commons.lang3.StringUtils.EMPTY;
 
 @Command(name = "mtadmin",
          description = "Manage mutation tracking",
          subcommands = { MTAdmin.GetConfig.class,
-                         MTAdmin.SetConfig.class })
+                         MTAdmin.SetConfig.class,
+                         MTAdmin.Recover.class })
 public class MTAdmin extends AbstractCommand
 {
     @Override
@@ -54,6 +57,7 @@ public class MTAdmin extends AbstractCommand
         @Override
         public void execute(NodeProbe probe)
         {
+            PrintStream out = probe.output() != null ? probe.output().out : this.out;
             if (probe.isMutationTrackingDisabled())
             {
                 out.println("Mutation tracking is not enabled");
@@ -62,6 +66,9 @@ public class MTAdmin extends AbstractCommand
 
             out.println("background_reconciliation_enabled: " + probe.getMutationTrackingBackgroundReconciliationEnabled());
             out.println("background_reconciliation_interval_ms: " + probe.getMutationTrackingBackgroundReconciliationIntervalMilliseconds());
+            out.println("recovery_fetch_block_size: " + probe.getMutationTrackingRecoveryFetchChunkSize());
+            out.println("recovery_concurrent_blocks_per_peer: " + probe.getMutationTrackingRecoveryConcurrentFetches());
+            out.println("recovery_fetch_timeout_ms: " + probe.getMutationTrackingRecoveryFetchTimeoutMilliseconds());
         }
     }
 
@@ -73,7 +80,8 @@ public class MTAdmin extends AbstractCommand
 
         @Parameters(index = "0", arity = "0..1", description = { "Mutation tracking param type.",
                                                               "Possible parameters: " +
-                                                              "[background_reconciliation_enabled|background_reconciliation_interval_ms]" })
+                                                              "[background_reconciliation_enabled|background_reconciliation_interval_ms|" +
+                                                              "recovery_fetch_block_size|recovery_concurrent_blocks_per_peer|recovery_fetch_timeout_ms]" })
         public String paramType;
 
         @Parameters(index = "1", description = "Mutation tracking param value", arity = "0..1")
@@ -90,6 +98,7 @@ public class MTAdmin extends AbstractCommand
             String type = args.get(0);
             String value = args.get(1);
 
+            PrintStream out = probe.output() != null ? probe.output().out : this.out;
             if (probe.isMutationTrackingDisabled())
             {
                 out.println("Mutation tracking is not enabled");
@@ -104,9 +113,67 @@ public class MTAdmin extends AbstractCommand
                 case "background_reconciliation_interval_ms":
                     probe.setMutationTrackingBackgroundReconciliationIntervalMilliseconds(Long.parseLong(value));
                     break;
+                case "recovery_fetch_block_size":
+                    probe.setMutationTrackingRecoveryFetchChunkSize(Integer.parseInt(value));
+                    break;
+                case "recovery_concurrent_blocks_per_peer":
+                    probe.setMutationTrackingRecoveryConcurrentFetches(Integer.parseInt(value));
+                    break;
+                case "recovery_fetch_timeout_ms":
+                    probe.setMutationTrackingRecoveryFetchTimeoutMilliseconds(Long.parseLong(value));
+                    break;
                 default:
                     throw new IllegalArgumentException("Unknown parameter: " + type);
             }
+        }
+    }
+
+    @Command(name = "recover", description = "Recover excluded mutation tracking ranges on this node")
+    public static class Recover extends AbstractCommand
+    {
+        @Parameters(index = "0", arity = "0..1", paramLabel = "keyspace", description = "Optional keyspace name to recover")
+        public String keyspace;
+
+        @Option(paramLabel = "start_token", names = { "-st", "--start-token" }, description = "Start token of the range to recover (exclusive)")
+        public String startToken = EMPTY;
+
+        @Option(paramLabel = "end_token", names = { "-et", "--end-token" }, description = "End token of the range to recover (inclusive)")
+        public String endToken = EMPTY;
+
+        @VisibleForTesting
+        protected PrintStream out = System.out;
+
+        @Override
+        public void execute(NodeProbe probe)
+        {
+            PrintStream out = probe.output() != null ? probe.output().out : this.out;
+            if (probe.isMutationTrackingDisabled())
+            {
+                out.println("Mutation tracking is not enabled");
+                return;
+            }
+
+            boolean hasStart = startToken != null && !startToken.isEmpty();
+            boolean hasEnd = endToken != null && !endToken.isEmpty();
+            checkArgument(hasStart == hasEnd, "Both -st/--start-token and -et/--end-token must be specified together.");
+
+            List<String> results = probe.recoverExcludedRanges(keyspace, hasStart ? startToken : null, hasEnd ? endToken : null);
+            if (results.isEmpty())
+            {
+                out.println("Nothing to recover.");
+                return;
+            }
+
+            boolean incomplete = false;
+            for (String result : results)
+            {
+                out.println(result);
+                if (result.startsWith("INCOMPLETE:"))
+                    incomplete = true;
+            }
+
+            if (incomplete)
+                throw new RuntimeException("One or more excluded ranges did not complete recovery");
         }
     }
 }

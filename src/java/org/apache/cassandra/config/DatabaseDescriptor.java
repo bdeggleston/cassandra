@@ -1680,6 +1680,12 @@ public class DatabaseDescriptor
             logInfo("shard_sealing_timeout", conf.shard_sealing_timeout, LOWEST_ACCEPTED_TIMEOUT);
             conf.shard_sealing_timeout = LOWEST_ACCEPTED_TIMEOUT;
         }
+
+        if (conf.mutation_tracking.recovery_fetch_timeout.toMilliseconds() < LOWEST_ACCEPTED_TIMEOUT.toMilliseconds())
+        {
+            logInfo("mutation_tracking.recovery_fetch_timeout", conf.mutation_tracking.recovery_fetch_timeout, LOWEST_ACCEPTED_TIMEOUT);
+            conf.mutation_tracking.recovery_fetch_timeout = LOWEST_ACCEPTED_TIMEOUT;
+        }
     }
 
     private static void logInfo(String property, DurationSpec.LongMillisecondsBound actualValue, DurationSpec.LongMillisecondsBound lowestAcceptedValue)

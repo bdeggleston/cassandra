@@ -50,4 +50,13 @@ public class MutationTrackingSpec
         DataStorageSpec.LongBytesBound threshold = journal_promotion_threshold;
         return threshold == null ? 0 : threshold.toBytes();
     }
+
+    /** Maximum mutation IDs requested from a peer per recovery fetch. */
+    public volatile int recovery_fetch_block_size = 1000;
+
+    /** Maximum concurrent recovery fetches per peer. */
+    public volatile int recovery_concurrent_blocks_per_peer = 4;
+
+    /** Maximum wait time for a generation's recovery fetch. */
+    public volatile DurationSpec.LongMillisecondsBound recovery_fetch_timeout = new DurationSpec.LongMillisecondsBound("2m");
 }

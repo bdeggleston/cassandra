@@ -103,7 +103,7 @@ public abstract class Log2OffsetsMap<T extends Offsets> implements Iterable<Shor
         return true;
     }
 
-    private static abstract class AbstractMutable<T extends Offsets.AbstractMutable<T>> extends Log2OffsetsMap<T>
+    static abstract class AbstractMutable<T extends Offsets.AbstractMutable<T>> extends Log2OffsetsMap<T>
     {
         protected final Long2ObjectHashMap<T> offsetMap = new Long2ObjectHashMap<>();
 

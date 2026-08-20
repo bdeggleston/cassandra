@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.replication;
 
+import java.util.List;
+
 /**
  * MBean exposing functionality for the Mutation Tracking service
  */
@@ -58,4 +60,27 @@ public interface MutationTrackingServiceMBean
      * @return the cluster safe mutation tracking version
      */
     int getClusterSafeVersion();
+
+    /** Sets recovery fetch chunk size in mutation IDs; takes effect on running recoveries. */
+    void setMutationTrackingRecoveryFetchChunkSize(int ids);
+
+    int getMutationTrackingRecoveryFetchChunkSize();
+
+    /** Sets maximum concurrent recovery fetches per peer; takes effect on running recoveries. */
+    void setMutationTrackingRecoveryConcurrentFetches(int fetches);
+
+    int getMutationTrackingRecoveryConcurrentFetches();
+
+    /** Sets per-generation recovery fetch timeout in milliseconds (minimum 1). */
+    void setMutationTrackingRecoveryFetchTimeoutMilliseconds(long timeoutMilliseconds);
+
+    long getMutationTrackingRecoveryFetchTimeoutMilliseconds();
+
+    /**
+     * Recovers excluded ranges on this node, optionally scoped to {@code keyspace} and token range
+     * {@code (startToken, endToken]}.
+     *
+     * @return one formatted status line per recovered or incomplete range
+     */
+    List<String> recoverExcludedRanges(String keyspace, String startToken, String endToken);
 }

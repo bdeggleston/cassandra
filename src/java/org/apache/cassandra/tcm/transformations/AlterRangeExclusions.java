@@ -20,8 +20,12 @@ package org.apache.cassandra.tcm.transformations;
 
 import java.io.IOException;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Map;
 
 import javax.annotation.Nonnull;
+
+import com.google.common.collect.ImmutableMap;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,7 +35,11 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.replication.MutationTrackingShards;
+import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
+import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
 import org.apache.cassandra.replication.RangeExclusions;
+import org.apache.cassandra.replication.ShardState;
 import org.apache.cassandra.replication.Version;
 import org.apache.cassandra.replication.VersionedAsymmetricSerializer;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -133,7 +141,32 @@ public class AlterRangeExclusions implements Transformation
         else
             logger.info("Clearing exclusion of node {} for ranges {} of keyspace {}", node, ranges, keyspace);
 
-        return Transformation.success(transformer.with(updated), LockedRanges.AffectedRanges.EMPTY);
+        transformer = transformer.with(updated);
+
+        if (operation == Operation.CLEAR)
+        {
+            ImmutableMap<ShardKey, ShardValue> ksShards = prev.mutationTrackingShards.keyspaces.get(keyspace);
+            if (ksShards != null)
+            {
+                for (Map.Entry<ShardKey, ShardValue> entry : ksShards.entrySet())
+                {
+                    ShardKey key = entry.getKey();
+                    ShardValue value = entry.getValue();
+                    if (value.state == ShardState.SEALING && Range.intersects(ranges, Collections.singleton(key.range)))
+                    {
+                        return new Rejected(INVALID, String.format("Cannot clear exclusion for node %s on keyspace %s: shard %s is currently SEALING",
+                                                                   node, keyspace, key));
+                    }
+                }
+
+                MutationTrackingShards updatedShards = prev.mutationTrackingShards.withoutExcluded(
+                    node.id(), (ks, key) -> ks.equals(keyspace) && !updated.isExcluded(node, keyspace, key.range));
+                if (updatedShards != prev.mutationTrackingShards)
+                    transformer = transformer.with(updatedShards);
+            }
+        }
+
+        return Transformation.success(transformer, LockedRanges.AffectedRanges.EMPTY);
     }
 
     @Override

@@ -37,6 +37,7 @@ import org.apache.cassandra.replication.Participants;
 import org.apache.cassandra.replication.ShardState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Transformation;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
 import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
@@ -96,6 +97,25 @@ public class MarkShardsSealed implements Transformation
                 ShardValue value = current.get(key);
                 if (value != null && value.state == ShardState.ACTIVE)
                     return new Rejected(INVALID, String.format("Can not mark shard %s of keyspace %s SEALED as it is still ACTIVE", key, entry.getKey()));
+            }
+        }
+
+        for (Map.Entry<String, ImmutableMap<ShardKey, Participants>> ksEntry : excluded.entrySet())
+        {
+            String keyspace = ksEntry.getKey();
+            for (Map.Entry<ShardKey, Participants> shardEntry : ksEntry.getValue().entrySet())
+            {
+                ShardKey key = shardEntry.getKey();
+                Participants excludedParticipants = shardEntry.getValue();
+                for (int nodeId : excludedParticipants.asSet())
+                {
+                    NodeId node = new NodeId(nodeId);
+                    if (!prev.rangeExclusions.isExcluded(node, keyspace, key.range))
+                    {
+                        return new Rejected(INVALID, String.format("Cannot seal shard %s of keyspace %s with excluded node %s: node is not excluded in rangeExclusions",
+                                                                   key, keyspace, node));
+                    }
+                }
             }
         }
 

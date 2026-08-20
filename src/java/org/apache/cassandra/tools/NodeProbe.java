@@ -2889,6 +2889,41 @@ public class NodeProbe implements AutoCloseable
     {
         mutationTrackingProxy.setClusterSafeVersion(version);
     }
+
+    public int getMutationTrackingRecoveryFetchChunkSize()
+    {
+        return mutationTrackingProxy.getMutationTrackingRecoveryFetchChunkSize();
+    }
+
+    public void setMutationTrackingRecoveryFetchChunkSize(int ids)
+    {
+        mutationTrackingProxy.setMutationTrackingRecoveryFetchChunkSize(ids);
+    }
+
+    public int getMutationTrackingRecoveryConcurrentFetches()
+    {
+        return mutationTrackingProxy.getMutationTrackingRecoveryConcurrentFetches();
+    }
+
+    public void setMutationTrackingRecoveryConcurrentFetches(int fetches)
+    {
+        mutationTrackingProxy.setMutationTrackingRecoveryConcurrentFetches(fetches);
+    }
+
+    public long getMutationTrackingRecoveryFetchTimeoutMilliseconds()
+    {
+        return mutationTrackingProxy.getMutationTrackingRecoveryFetchTimeoutMilliseconds();
+    }
+
+    public void setMutationTrackingRecoveryFetchTimeoutMilliseconds(long timeoutMilliseconds)
+    {
+        mutationTrackingProxy.setMutationTrackingRecoveryFetchTimeoutMilliseconds(timeoutMilliseconds);
+    }
+
+    public List<String> recoverExcludedRanges(String keyspace, String startToken, String endToken)
+    {
+        return mutationTrackingProxy.recoverExcludedRanges(keyspace, startToken, endToken);
+    }
 }
 
 class ColumnFamilyStoreMBeanIterator implements Iterator<Map.Entry<String, ColumnFamilyStoreMBean>>

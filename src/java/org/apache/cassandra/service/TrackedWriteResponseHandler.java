@@ -25,6 +25,7 @@ import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.replication.ActiveLogReconciler.Priority;
 import org.apache.cassandra.replication.MutationId;
 import org.apache.cassandra.replication.MutationTrackingService;
 
@@ -66,7 +67,7 @@ public class TrackedWriteResponseHandler<T> extends AbstractWriteResponseHandler
     {
         if (logger.isTraceEnabled())
             logger.trace("Write failed for mutation {} from {}: {}", mutationId, from, failure);
-        MutationTrackingService.instance().retryFailedWrite(mutationId, from, failure);
+        MutationTrackingService.instance().retryFailedWrite(mutationId, from, failure, Priority.REGULAR);
         wrapped.onFailure(from, failure);
     }
 

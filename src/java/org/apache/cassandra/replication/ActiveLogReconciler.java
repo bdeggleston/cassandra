@@ -18,7 +18,10 @@
 package org.apache.cassandra.replication;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -62,7 +65,8 @@ public final class ActiveLogReconciler implements Shutdownable
     public enum Priority
     {
         HIGH(0),
-        REGULAR(1);
+        REGULAR(1),
+        RECOVERY(2);
 
         public final int id;
 
@@ -100,6 +104,11 @@ public final class ActiveLogReconciler implements Shutdownable
     // regular write retries
     private final ManyToOneConcurrentLinkedQueue<Task> regularPriorityTasks;
 
+    private final ManyToOneConcurrentLinkedQueue<Task> recoveryPriorityTasks;
+
+    // Per-pass task limits per queue, highest priority first.
+    private static final int[] SEND_BATCH = { 256, 64, 16 };
+
     private final Interruptible executor;
     private final Semaphore haveWork;
 
@@ -107,6 +116,7 @@ public final class ActiveLogReconciler implements Shutdownable
     {
         highPriorityTasks = new ManyToOneConcurrentLinkedQueue<>();
         regularPriorityTasks = new ManyToOneConcurrentLinkedQueue<>();
+        recoveryPriorityTasks = new ManyToOneConcurrentLinkedQueue<>();
         haveWork = newSemaphore(1);
         executor = executorFactory().infiniteLoop("Active-Log-Reconciler", new SendRunnable(), SAFE, NON_DAEMON, SYNCHRONIZED);
     }
@@ -117,7 +127,7 @@ public final class ActiveLogReconciler implements Shutdownable
      */
     void schedule(ShortMutationId mutationId, InetAddressAndPort toHost, Priority priority)
     {
-        queue(priority).offer(Task.from(mutationId, toHost));
+        queue(priority).offer(Task.from(mutationId, toHost, priority));
         haveWork.release(1);
     }
 
@@ -128,7 +138,7 @@ public final class ActiveLogReconciler implements Shutdownable
     void schedule(Offsets offsets, InetAddressAndPort toHost, Priority priority)
     {
         ManyToOneConcurrentLinkedQueue<Task> queue = queue(priority);
-        offsets.forEach(id -> queue.offer(Task.from(id, toHost)));
+        offsets.forEach(id -> queue.offer(Task.from(id, toHost, priority)));
         haveWork.release(1);
     }
 
@@ -138,7 +148,33 @@ public final class ActiveLogReconciler implements Shutdownable
         {
             case HIGH: return highPriorityTasks;
             case REGULAR: return regularPriorityTasks;
+            case RECOVERY: return recoveryPriorityTasks;
             default: throw new IllegalStateException();
+        }
+    }
+
+    @VisibleForTesting
+    static <T> void sendByPriority(List<ManyToOneConcurrentLinkedQueue<T>> queues, int[] limits, Consumer<T> send)
+    {
+        boolean sending = true;
+        while (sending)
+        {
+            sending = false;
+            for (int i = 0; i < queues.size(); i++)
+            {
+                ManyToOneConcurrentLinkedQueue<T> queue = queues.get(i);
+                if (queue == null)
+                    continue;
+
+                for (int sent = 0; sent < limits[i]; sent++)
+                {
+                    T task = queue.poll();
+                    if (task == null)
+                        break;
+                    send.accept(task);
+                    sending = true;
+                }
+            }
         }
     }
 
@@ -150,28 +186,26 @@ public final class ActiveLogReconciler implements Shutdownable
             if (isPaused || isShutdown) return;
 
             // TODO (expected): backoff, rate limits, per host and total
-            Task task;
-            while ((task = highPriorityTasks.poll()) != null)
-                task.send();
-            if (!isRegularPriorityPaused)
-            {
-                while ((task = regularPriorityTasks.poll()) != null)
-                    task.send();
-            }
+            List<ManyToOneConcurrentLinkedQueue<Task>> queues =
+                Arrays.asList(highPriorityTasks,
+                              isRegularPriorityPaused ? null : regularPriorityTasks,
+                              recoveryPriorityTasks);
+            sendByPriority(queues, SEND_BATCH, Task::send);
 
             haveWork.acquire(1);
         }
     }
 
-    private static abstract class Task implements RequestCallback<NoPayload>
+    @VisibleForTesting
+    static abstract class Task implements RequestCallback<NoPayload>
     {
-        private static Task from(ShortMutationId id, InetAddressAndPort toHost)
+        private static Task from(ShortMutationId id, InetAddressAndPort toHost, Priority priority)
         {
             CoordinatedTransfer transfer = TransferTrackingService.instance().getActivatedTransfer(id);
             if (transfer != null)
                 return new TransferTask(transfer, toHost);
             else
-                return new MutationTask(id, toHost);
+                return new MutationTask(id, toHost, priority);
         }
 
         abstract void send();
@@ -181,11 +215,13 @@ public final class ActiveLogReconciler implements Shutdownable
     {
         private final ShortMutationId mutationId;
         private final InetAddressAndPort toHost;
+        private final Priority priority;
 
-        MutationTask(ShortMutationId mutationId, InetAddressAndPort toHost)
+        MutationTask(ShortMutationId mutationId, InetAddressAndPort toHost, Priority priority)
         {
             this.mutationId = mutationId;
             this.toHost = toHost;
+            this.priority = priority;
         }
 
         @Override
@@ -203,7 +239,7 @@ public final class ActiveLogReconciler implements Shutdownable
         @Override
         public void onFailure(InetAddressAndPort from, RequestFailure failureReason)
         {
-            MutationTrackingService.instance().retryFailedWrite(mutationId, toHost, failureReason);
+            MutationTrackingService.instance().retryFailedWrite(mutationId, toHost, failureReason, priority);
         }
 
         @Override
@@ -362,5 +398,17 @@ public final class ActiveLogReconciler implements Shutdownable
     void resumeRegularPriorityForTesting()
     {
         isRegularPriorityPaused = false;
+    }
+
+    @VisibleForTesting
+    int queueSize(Priority priority)
+    {
+        return queue(priority).size();
+    }
+
+    @VisibleForTesting
+    Task pollForTesting(Priority priority)
+    {
+        return queue(priority).poll();
     }
 }

@@ -40,7 +40,7 @@ public class Participants
 
     private final int[] hosts;
 
-    Participants(Collection<Integer> participants)
+    public Participants(Collection<Integer> participants)
     {
         int i = 0;
         int[] hosts = new int[participants.size()];
@@ -55,7 +55,7 @@ public class Participants
         this.hosts = hosts;
     }
 
-    int size()
+    public int size()
     {
         return hosts.length;
     }
@@ -68,7 +68,7 @@ public class Participants
         return idx;
     }
 
-    boolean contains(int hostId)
+    public boolean contains(int hostId)
     {
         return Arrays.binarySearch(hosts, hostId) >= 0;
     }

@@ -17,8 +17,13 @@
  */
 package org.apache.cassandra.replication;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import com.google.common.collect.Lists;
 
 import org.jctools.maps.NonBlockingHashMap;
 import org.slf4j.Logger;
@@ -41,6 +46,7 @@ public class IncomingMutations implements ExpiredStatePurger.Expireable
 {
     private static final Logger logger = LoggerFactory.getLogger(IncomingMutations.class);
 
+    private final PersistentListeners persistentListeners = new PersistentListeners();
     private final NonBlockingHashMap<ShortMutationId, Listeners> listenersMap = new NonBlockingHashMap<>();
 
     /**
@@ -59,10 +65,21 @@ public class IncomingMutations implements ExpiredStatePurger.Expireable
         return prev == null;
     }
 
+    public void addPersistentListener(PersistentListener listener)
+    {
+        persistentListeners.add(listener);
+    }
+
+    public void removePersistentListener(PersistentListener listener)
+    {
+        persistentListeners.remove(listener);
+    }
+
     public void invokeListeners(ShortMutationId mutationId)
     {
         Listeners listeners = listenersMap.remove(mutationId);
         if (listeners != null) listeners.invokeListeners(mutationId);
+        persistentListeners.onWrite(mutationId);
     }
 
     @Override
@@ -153,6 +170,52 @@ public class IncomingMutations implements ExpiredStatePurger.Expireable
 
         default void onTimeout(ShortMutationId mutationId)
         {
+        }
+    }
+
+    public interface PersistentListener
+    {
+        void onWrite(ShortMutationId mutationId);
+    }
+
+    private static class PersistentListeners
+    {
+        private final AtomicReference<PersistentListener[]> listeners = new AtomicReference<>(new PersistentListener[0]);
+
+        void add(PersistentListener listener)
+        {
+            for (;;)
+            {
+                PersistentListener[] current = listeners.get();
+                List<PersistentListener> next = Lists.newArrayList(current);
+                next.add(listener);
+                if (listeners.compareAndSet(current, next.toArray(PersistentListener[]::new)))
+                    return;
+            }
+        }
+
+        void remove(PersistentListener listener)
+        {
+            for (;;)
+            {
+                PersistentListener[] current = listeners.get();
+                List<PersistentListener> next = new ArrayList<>();
+                for (PersistentListener existing : current)
+                {
+                    if (existing.equals(listener))
+                        continue;
+                    next.add(existing);
+                }
+                if (listeners.compareAndSet(current, next.toArray(PersistentListener[]::new)))
+                    return;
+            }
+        }
+
+        void onWrite(ShortMutationId mutationId)
+        {
+            PersistentListener[] current = listeners.get();
+            for (PersistentListener listener : current)
+                listener.onWrite(mutationId);
         }
     }
 }

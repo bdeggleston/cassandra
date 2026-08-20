@@ -47,13 +47,16 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.CoordinatorBehindException;
 import org.apache.cassandra.exceptions.UnknownShardException;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.repair.RepairJobDesc;
 import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.repair.SymmetricRemoteSyncTask;
 import org.apache.cassandra.repair.SyncTask;
 import org.apache.cassandra.repair.SyncTasks;
+import org.apache.cassandra.replication.recovery.RecoveryInfo;
 import org.apache.cassandra.replication.MutationTrackingService.KeyspaceShards;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardKey;
 import org.apache.cassandra.replication.MutationTrackingShards.ShardValue;
@@ -64,10 +67,15 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.streaming.PreviewKind;
+import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.TimeUUID;
+import org.apache.cassandra.utils.concurrent.Ref;
 
 import static org.apache.cassandra.replication.MutationTrackingService.TestAccess.createTestKeyspaceShards;
 import static org.apache.cassandra.replication.MutationTrackingService.TestAccess.setKeyspaceShardsUnsafe;
@@ -76,6 +84,13 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
@@ -500,28 +515,201 @@ public class MutationTrackingServiceTest
     }
 
     @Test
-    public void testPrepareReplayResolvesUnknownLogByShardEpoch()
+    public void testPrepareWriteRejectsSealedShard()
     {
         int localId = ClusterMetadata.current().myNodeId().id();
-        int remoteId = localId + 1;
-        Participants participants = new Participants(List.of(localId, remoteId));
+        Participants participants = new Participants(List.of(localId));
         MutationTrackingService service = startedService();
 
         ClusterMetadata base = ClusterMetadata.current();
         long e1 = base.nextEpoch().getEpoch();
         ShardKey key = new ShardKey(range("a", "m"), e1);
-        MutationTrackingService.TestAccess.onNewClusterMetadata(service, withShards(base, TEST_KEYSPACE, Map.of(key, new ShardValue(participants))));
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, withShards(base, TEST_KEYSPACE, Map.of(key, new ShardValue(participants).asSealed(base.nextEpoch().getEpoch()))));
         Shard shard = shard(service, TEST_KEYSPACE, key);
+        assertTrue(shard.isLocallySealed());
 
-        assertNull(service.prepareReplay(mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 1), Mutation.NO_SHARD_EPOCH)));
-        assertNull(service.prepareReplay(mutation("c").withMutationIdAndShardEpoch(remoteMutationId(remoteId, 2), e1 + 1)));
+        MutationId id = remoteMutationId(localId, 1);
+        Mutation mutation = mutation("c").withMutationIdAndShardEpoch(id, e1);
+        assertThatThrownBy(() -> service.prepareWrite(mutation))
+            .isInstanceOf(CoordinatorBehindException.class)
+            .hasMessageContaining("Cannot write to sealed shard");
+    }
 
-        MutationId id = remoteMutationId(remoteId, 3);
-        MutationTrackingService.TrackedWrite write = service.prepareReplay(mutation("c").withMutationIdAndShardEpoch(id, e1));
+    @Test
+    public void testActivateLocalRejectsLocallySealedShardBeforePendingActivation()
+    {
+        int localId = ClusterMetadata.current().myNodeId().id();
+        Participants participants = new Participants(List.of(localId));
+        MutationTrackingService service = startedService();
+
+        ClusterMetadata base = ClusterMetadata.current();
+        long e1 = base.nextEpoch().getEpoch();
+        ShardKey key = new ShardKey(range("a", "m"), e1);
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, withShards(base, TEST_KEYSPACE, Map.of(key, new ShardValue(participants).asSealed(base.nextEpoch().getEpoch()))));
+        Shard shard = shard(service, TEST_KEYSPACE, key);
+        assertTrue(shard.isLocallySealed());
+
+        TimeUUID planId = TimeUUID.Generator.nextTimeUUID();
+        ShortMutationId transferId = new ShortMutationId(remoteMutationId(localId, 1).asLogId(), 1);
+        SSTableReader mockSSTable = mock(SSTableReader.class);
+        when(mockSSTable.selfRef()).thenReturn(mock(Ref.class));
+        when(mockSSTable.getFirst()).thenReturn(ByteOrderedPartitioner.instance.decorateKey(ByteBufferUtil.bytes("b")));
+        when(mockSSTable.getLast()).thenReturn(ByteOrderedPartitioner.instance.decorateKey(ByteBufferUtil.bytes("k")));
+        PendingLocalTransfer pending = spy(new PendingLocalTransfer(planId, transferId, List.of(mockSSTable)));
+        doReturn(true).when(pending).activate(any(), any());
+        doReturn(Collections.emptySet()).when(pending).directories();
+
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        ActivationRequest request = new ActivationRequest(StreamOperation.IMPORT,
+                                                          Pair.create(self, self),
+                                                          ActivationRequest.Phase.COMMIT,
+                                                          transferId,
+                                                          new NodeId(localId),
+                                                          key.range,
+                                                          e1,
+                                                          TEST_KEYSPACE,
+                                                          planId);
+
+        TransferTrackingService.instance().received(pending);
+        try
+        {
+            assertThatThrownBy(() -> service.activateLocal(request))
+                .isInstanceOf(CoordinatorBehindException.class)
+                .hasMessageContaining("sealed shard");
+
+            verify(pending, never()).activate(any(), any());
+            RecoveryInfo info = service.recoveryInfoFor(TEST_KEYSPACE, e1, shard.range);
+            assertFalse(info.sealedSet.contains(transferId));
+        }
+        finally
+        {
+            TransferTrackingService.instance().purge(pending);
+        }
+    }
+
+    @Test
+    public void testActivateLocalAllowsSealedShardWhenExcludedFromSeal()
+    {
+        int localId = ClusterMetadata.current().myNodeId().id();
+        int peerId = localId + 1;
+        Participants participants = new Participants(List.of(localId, peerId));
+        Participants excluded = new Participants(List.of(localId));
+        MutationTrackingService service = startedService();
+
+        ClusterMetadata base = ClusterMetadata.current();
+        long e1 = base.nextEpoch().getEpoch();
+        ShardKey key = new ShardKey(range("a", "m"), e1);
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, withShards(base, TEST_KEYSPACE, Map.of(key, new ShardValue(participants).asSealed(base.nextEpoch().getEpoch(), excluded))));
+        Shard shard = shard(service, TEST_KEYSPACE, key);
+        assertTrue(shard.isSealed());
+        assertFalse(shard.isLocallySealed());
+
+        TimeUUID planId = TimeUUID.Generator.nextTimeUUID();
+        ShortMutationId transferId = new ShortMutationId(remoteMutationId(peerId, 1).asLogId(), 1);
+        SSTableReader mockSSTable = mock(SSTableReader.class);
+        when(mockSSTable.selfRef()).thenReturn(mock(Ref.class));
+        when(mockSSTable.getFirst()).thenReturn(ByteOrderedPartitioner.instance.decorateKey(ByteBufferUtil.bytes("b")));
+        when(mockSSTable.getLast()).thenReturn(ByteOrderedPartitioner.instance.decorateKey(ByteBufferUtil.bytes("k")));
+        PendingLocalTransfer pending = spy(new PendingLocalTransfer(planId, transferId, List.of(mockSSTable)));
+        doReturn(true).when(pending).activate(any(), any());
+        doReturn(Collections.emptySet()).when(pending).directories();
+
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        ActivationRequest request = new ActivationRequest(StreamOperation.IMPORT,
+                                                          Pair.create(self, self),
+                                                          ActivationRequest.Phase.COMMIT,
+                                                          transferId,
+                                                          new NodeId(peerId),
+                                                          key.range,
+                                                          e1,
+                                                          TEST_KEYSPACE,
+                                                          planId);
+
+        TransferTrackingService.instance().received(pending);
+        try
+        {
+            service.activateLocal(request);
+
+            verify(pending).activate(any(), any());
+            assertTrue(shard.collectLocallyWitnessedOffsets().contains(transferId));
+        }
+        finally
+        {
+            TransferTrackingService.instance().purge(pending);
+        }
+    }
+
+    @Test
+    public void testPrepareReplayAcceptsSealedShardAndRestoresLogAndOffsets()
+    {
+        int localId = ClusterMetadata.current().myNodeId().id();
+        Participants participants = new Participants(List.of(localId));
+        MutationTrackingService service = startedService();
+
+        ClusterMetadata base = ClusterMetadata.current();
+        long e1 = base.nextEpoch().getEpoch();
+        ShardKey key = new ShardKey(range("a", "m"), e1);
+        MutationTrackingService.TestAccess.onNewClusterMetadata(service, withShards(base, TEST_KEYSPACE, Map.of(key, new ShardValue(participants).asSealed(base.nextEpoch().getEpoch()))));
+        Shard shard = shard(service, TEST_KEYSPACE, key);
+        assertTrue(shard.isLocallySealed());
+
+        MutationId id = remoteMutationId(localId, 1);
+        Mutation mutation = mutation("c").withMutationIdAndShardEpoch(id, e1);
+        MutationTrackingService.TrackedWrite write = service.prepareReplay(mutation);
         assertNotNull(write);
-        assertTrue(write.start());
+        assertTrue("Replay write should start even on a sealed shard", write.start());
         write.finish();
+
         assertSame(shard, service.getShard(id.asLogId()));
+        RecoveryInfo info = service.recoveryInfoFor(TEST_KEYSPACE, e1, shard.range);
+        assertTrue(info.known);
+        assertNotNull(info.sealedSet);
+        assertTrue(info.sealedSet.contains(new ShortMutationId(id.asLogId(), id.offset())));
+    }
+
+    @Test
+    public void testRecoveryInfoForUnknownActiveAndExcludedShards()
+    {
+        int localId = ClusterMetadata.current().myNodeId().id();
+        int peerId = localId + 1;
+        Participants participants = new Participants(List.of(localId, peerId));
+        Participants localExcluded = new Participants(List.of(localId));
+        Participants peerExcluded = new Participants(List.of(peerId));
+        MutationTrackingService service = startedService();
+
+        ClusterMetadata base = ClusterMetadata.current();
+        long e1 = base.nextEpoch().getEpoch();
+        ShardKey activeKey = new ShardKey(range("a", "f"), e1);
+        ShardKey locallyExcludedKey = new ShardKey(range("f", "m"), e1);
+        ShardKey peerExcludedKey = new ShardKey(range("m", "z"), e1);
+
+        MutationTrackingService.TestAccess.onNewClusterMetadata(
+            service,
+            withShards(base, TEST_KEYSPACE, Map.of(
+                activeKey, new ShardValue(participants),
+                locallyExcludedKey, new ShardValue(participants).asSealed(e1, localExcluded),
+                peerExcludedKey, new ShardValue(participants).asSealed(e1, peerExcluded))));
+
+        RecoveryInfo unknownKs = service.recoveryInfoFor("unknown_ks", e1, activeKey.range);
+        assertFalse(unknownKs.known);
+        assertNull(unknownKs.sealedSet);
+
+        RecoveryInfo unknownEpoch = service.recoveryInfoFor(TEST_KEYSPACE, e1 + 99, activeKey.range);
+        assertFalse(unknownEpoch.known);
+        assertNull(unknownEpoch.sealedSet);
+
+        RecoveryInfo activeInfo = service.recoveryInfoFor(TEST_KEYSPACE, e1, activeKey.range);
+        assertTrue(activeInfo.known);
+        assertNull(activeInfo.sealedSet);
+
+        RecoveryInfo excludedInfo = service.recoveryInfoFor(TEST_KEYSPACE, e1, locallyExcludedKey.range);
+        assertTrue(excludedInfo.known);
+        assertNull(excludedInfo.sealedSet);
+
+        RecoveryInfo sealedInfo = service.recoveryInfoFor(TEST_KEYSPACE, e1, peerExcludedKey.range);
+        assertTrue(sealedInfo.known);
+        assertNotNull(sealedInfo.sealedSet);
+        assertEquals(peerExcluded, sealedInfo.excluded);
     }
 
     @Test

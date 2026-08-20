@@ -366,6 +366,11 @@ public class MutationJournal
         return ptr;
     }
 
+    public void syncBlocking()
+    {
+        journal.syncBlocking();
+    }
+
     /**
      * Called by post-flush callback, Memtable is fully flushed to SSTable.
      */
