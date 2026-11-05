@@ -57,6 +57,7 @@ import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.net.CMSIdentifierMismatchException;
 import org.apache.cassandra.replication.MutationTrackingShards;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
@@ -116,6 +117,7 @@ public class ClusterMetadata
     public final ConsensusMigrationState consensusMigrationState;
     public final MutationTrackingShards mutationTrackingShards;
     public final MutationTrackingMigrationState mutationTrackingMigrationState;
+    public final RangeExclusions rangeExclusions;
     public final ImmutableMap<ExtensionKey<?,?>, ExtensionValue<?>> extensions;
     public final AccordStaleReplicas accordStaleReplicas;
 
@@ -156,6 +158,7 @@ public class ClusterMetadata
              ConsensusMigrationState.EMPTY,
              MutationTrackingShards.EMPTY,
              MutationTrackingMigrationState.EMPTY,
+             RangeExclusions.EMPTY,
              ImmutableMap.of(),
              AccordStaleReplicas.EMPTY);
     }
@@ -171,6 +174,7 @@ public class ClusterMetadata
                            InProgressSequences inProgressSequences,
                            ConsensusMigrationState consensusMigrationState,
                            MutationTrackingMigrationState mutationTrackingMigrationState,
+                           RangeExclusions rangeExclusions,
                            Map<ExtensionKey<?, ?>, ExtensionValue<?>> extensions,
                            AccordStaleReplicas accordStaleReplicas)
     {
@@ -218,6 +222,7 @@ public class ClusterMetadata
              consensusMigrationState,
              mutationTrackingShards,
              mutationTrackingMigrationState,
+             RangeExclusions.EMPTY,
              extensions,
              accordStaleReplicas);
     }
@@ -235,6 +240,7 @@ public class ClusterMetadata
                            ConsensusMigrationState consensusMigrationState,
                            MutationTrackingShards mutationTrackingShards,
                            MutationTrackingMigrationState mutationTrackingMigrationState,
+                           RangeExclusions rangeExclusions,
                            Map<ExtensionKey<?, ?>, ExtensionValue<?>> extensions,
                            AccordStaleReplicas accordStaleReplicas)
     {
@@ -255,6 +261,7 @@ public class ClusterMetadata
         this.consensusMigrationState = consensusMigrationState;
         this.mutationTrackingShards = mutationTrackingShards;
         this.mutationTrackingMigrationState = mutationTrackingMigrationState;
+        this.rangeExclusions = rangeExclusions;
         this.extensions = ImmutableMap.copyOf(extensions);
         this.locator = Locator.usingDirectory(directory);
         this.accordStaleReplicas = accordStaleReplicas;
@@ -315,6 +322,7 @@ public class ClusterMetadata
                                    capLastModified(consensusMigrationState, epoch),
                                    capLastModified(mutationTrackingShards, epoch),
                                    capLastModified(mutationTrackingMigrationState, epoch),
+                                   capLastModified(rangeExclusions, epoch),
                                    capLastModified(extensions, epoch),
                                    capLastModified(accordStaleReplicas, epoch));
     }
@@ -340,6 +348,7 @@ public class ClusterMetadata
                                    consensusMigrationState,
                                    mutationTrackingShards,
                                    mutationTrackingMigrationState,
+                                   rangeExclusions,
                                    extensions,
                                    accordStaleReplicas);
     }
@@ -521,6 +530,7 @@ public class ClusterMetadata
         private ConsensusMigrationState consensusMigrationState;
         private MutationTrackingShards mutationTrackingShards;
         private MutationTrackingMigrationState mutationTrackingMigrationState;
+        private RangeExclusions rangeExclusions;
         private final Map<ExtensionKey<?, ?>, ExtensionValue<?>> extensions;
         private final Set<MetadataKey> modifiedKeys;
         private AccordStaleReplicas accordStaleReplicas;
@@ -540,6 +550,7 @@ public class ClusterMetadata
             this.consensusMigrationState = metadata.consensusMigrationState;
             this.mutationTrackingShards = metadata.mutationTrackingShards;
             this.mutationTrackingMigrationState = metadata.mutationTrackingMigrationState;
+            this.rangeExclusions = metadata.rangeExclusions;
             extensions = new HashMap<>(metadata.extensions);
             modifiedKeys = new HashSet<>();
             accordStaleReplicas = metadata.accordStaleReplicas;
@@ -753,6 +764,12 @@ public class ClusterMetadata
             return this;
         }
 
+        public Transformer with(RangeExclusions rangeExclusions)
+        {
+            this.rangeExclusions = rangeExclusions;
+            return this;
+        }
+
         public Transformer with(ExtensionKey<?, ?> key, ExtensionValue<?> obj)
         {
             if (MetadataKeys.CORE_METADATA.containsKey(key))
@@ -872,6 +889,12 @@ public class ClusterMetadata
                 mutationTrackingMigrationState = mutationTrackingMigrationState.withLastModified(epoch);
             }
 
+            if (rangeExclusions != base.rangeExclusions)
+            {
+                modifiedKeys.add(MetadataKeys.RANGE_EXCLUSIONS);
+                rangeExclusions = rangeExclusions.withLastModified(epoch);
+            }
+
             if (consensusMigrationState != base.consensusMigrationState || schema != base.schema)
             {
                 consensusMigrationState.validateAgainstSchema(schema);
@@ -895,6 +918,7 @@ public class ClusterMetadata
                                                        consensusMigrationState,
                                                        mutationTrackingShards,
                                                        mutationTrackingMigrationState,
+                                                       rangeExclusions,
                                                        extensions,
                                                        accordStaleReplicas),
                                    ImmutableSet.copyOf(modifiedKeys));
@@ -915,6 +939,7 @@ public class ClusterMetadata
                                        consensusMigrationState,
                                        mutationTrackingShards,
                                        mutationTrackingMigrationState,
+                                       rangeExclusions,
                                        extensions,
                                        accordStaleReplicas);
         }
@@ -1192,12 +1217,14 @@ public class ClusterMetadata
                 ConsensusMigrationState.serializer.serialize(metadata.consensusMigrationState, out, version);
                 AccordStaleReplicas.serializer.serialize(metadata.accordStaleReplicas, out, version);
             }
-
             if (version.isAtLeast(MIN_MUTATION_TRACKING_TOPOLOGY_VERSION))
                 MutationTrackingShards.serializer.serialize(metadata.mutationTrackingShards, out, metadata.partitioner, version);
 
             if (version.isAtLeast(MIN_MUTATION_TRACKING_VERSION))
                 MutationTrackingMigrationState.serializer.serialize(metadata.mutationTrackingMigrationState, out, version);
+
+            if (version.isAtLeast(MIN_MUTATION_TRACKING_TOPOLOGY_VERSION))
+                RangeExclusions.serializer.serialize(metadata.rangeExclusions, out, version);
 
             LockedRanges.serializer.serialize(metadata.lockedRanges, out, version);
             InProgressSequences.serializer.serialize(metadata.inProgressSequences, out, version);
@@ -1240,7 +1267,6 @@ public class ClusterMetadata
 
             AccordFastPath accordFastPath;
             ConsensusMigrationState consensusMigrationState;
-            MutationTrackingMigrationState mutationTrackingMigrationState;
             AccordStaleReplicas staleReplicas;
 
             if (version.isAtLeast(MIN_ACCORD_VERSION))
@@ -1260,10 +1286,17 @@ public class ClusterMetadata
                                                           ? MutationTrackingShards.serializer.deserialize(in, partitioner, version)
                                                           : MutationTrackingShards.EMPTY;
 
+            MutationTrackingMigrationState mutationTrackingMigrationState;
             if (version.isAtLeast(MIN_MUTATION_TRACKING_VERSION))
                 mutationTrackingMigrationState = MutationTrackingMigrationState.serializer.deserialize(in, version);
             else
                 mutationTrackingMigrationState = MutationTrackingMigrationState.EMPTY;
+
+            RangeExclusions rangeExclusions;
+            if (version.isAtLeast(MIN_MUTATION_TRACKING_TOPOLOGY_VERSION))
+                rangeExclusions = RangeExclusions.serializer.deserialize(in, version);
+            else
+                rangeExclusions = RangeExclusions.EMPTY;
 
             LockedRanges lockedRanges = LockedRanges.serializer.deserialize(in, version);
             InProgressSequences ips = InProgressSequences.serializer.deserialize(in, version);
@@ -1289,6 +1322,7 @@ public class ClusterMetadata
                                        consensusMigrationState,
                                        mutationTrackingShards,
                                        mutationTrackingMigrationState,
+                                       rangeExclusions,
                                        extensions,
                                        staleReplicas);
         }
@@ -1341,6 +1375,9 @@ public class ClusterMetadata
 
             if (version.isAtLeast(MIN_MUTATION_TRACKING_VERSION))
                 size += MutationTrackingMigrationState.serializer.serializedSize(metadata.mutationTrackingMigrationState, version);
+
+            if (version.isAtLeast(MIN_MUTATION_TRACKING_TOPOLOGY_VERSION))
+                size += RangeExclusions.serializer.serializedSize(metadata.rangeExclusions, version);
 
             size += LockedRanges.serializer.serializedSize(metadata.lockedRanges, version) +
                     InProgressSequences.serializer.serializedSize(metadata.inProgressSequences, version);

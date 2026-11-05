@@ -31,8 +31,11 @@ import org.mockito.Mockito;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.tcm.ClusterMetadata.Transformer.Transformed;
@@ -62,6 +65,7 @@ import static org.apache.cassandra.tcm.MetadataKeys.LOCKED_RANGES;
 import static org.apache.cassandra.tcm.MetadataKeys.MUTATION_TRACKING_MIGRATION_STATE;
 import static org.apache.cassandra.tcm.MetadataKeys.MUTATION_TRACKING_SHARDS;
 import static org.apache.cassandra.tcm.MetadataKeys.NODE_DIRECTORY;
+import static org.apache.cassandra.tcm.MetadataKeys.RANGE_EXCLUSIONS;
 import static org.apache.cassandra.tcm.MetadataKeys.SCHEMA;
 import static org.apache.cassandra.tcm.MetadataKeys.TOKEN_MAP;
 import static org.apache.cassandra.tcm.ownership.OwnershipUtils.randomPlacements;
@@ -158,6 +162,43 @@ public class ClusterMetadataTransformationTest
         DataPlacements trivial = DataPlacements.builder(1).with(ReplicationParams.simple(1), DataPlacement.empty()).build();
         transformed = transformed.metadata.transformer().with(trivial).build();
         assertModifications(transformed, DATA_PLACEMENTS);
+    }
+
+    @Test
+    public void testModifyRangeExclusions()
+    {
+        ClusterMetadata metadata = new ClusterMetadata(Murmur3Partitioner.instance, Directory.EMPTY, DistributedSchema.empty());
+        // Initial state has RangeExclusions.EMPTY, so supplying the same value results in no change
+        Transformed transformed = metadata.transformer().with(RangeExclusions.EMPTY).build();
+        assertModifications(transformed);
+
+        NodeId node = new NodeId(1);
+        Range<Token> range = new Range<>(token(10), token(20));
+        RangeExclusions exclusions = RangeExclusions.EMPTY.with(epoch(random), node, "ks", Collections.singletonList(range));
+        transformed = transformed.metadata.transformer().with(exclusions).build();
+        assertModifications(transformed, RANGE_EXCLUSIONS);
+        assertTrue(transformed.metadata.rangeExclusions.isExcluded(node, "ks", range));
+    }
+
+    @Test
+    public void testRangeExclusionsSurvivePlacementRecalculation()
+    {
+        ClusterMetadata metadata = new ClusterMetadata(Murmur3Partitioner.instance, Directory.EMPTY, DistributedSchema.empty());
+
+        NodeId node = new NodeId(1);
+        Range<Token> range = new Range<>(token(10), token(20));
+        RangeExclusions exclusions = RangeExclusions.EMPTY.with(epoch(random), node, "ks", Collections.singletonList(range));
+        Transformed transformed = metadata.transformer().with(exclusions).build();
+        assertTrue(transformed.metadata.rangeExclusions.isExcluded(node, "ks", range));
+
+        DataPlacements recalculated = DataPlacements.builder(1).with(ReplicationParams.simple(1), DataPlacement.empty()).build();
+        transformed = transformed.metadata.transformer().with(recalculated).build();
+        assertModifications(transformed, DATA_PLACEMENTS);
+
+        assertTrue("exclusions must survive a wholesale placement recalculation",
+                   transformed.metadata.rangeExclusions.isExcluded(node, "ks", range));
+        assertEquals(exclusions.excludedRanges(node, "ks"),
+                     transformed.metadata.rangeExclusions.excludedRanges(node, "ks"));
     }
 
     @Test
@@ -326,6 +367,8 @@ public class ClusterMetadataTransformationTest
             return metadata.mutationTrackingMigrationState;
         else if (key == MUTATION_TRACKING_SHARDS)
             return metadata.mutationTrackingShards;
+        else if (key == RANGE_EXCLUSIONS)
+            return metadata.rangeExclusions;
 
         throw new IllegalArgumentException("Unknown metadata key " + key);
     }

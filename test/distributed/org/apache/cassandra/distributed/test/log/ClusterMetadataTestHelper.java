@@ -19,6 +19,7 @@
 package org.apache.cassandra.distributed.test.log;
 
 import java.net.UnknownHostException;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -45,12 +46,14 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
@@ -60,6 +63,7 @@ import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.SchemaTransformation;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.accord.AccordFastPath;
 import org.apache.cassandra.service.accord.AccordStaleReplicas;
@@ -76,6 +80,8 @@ import org.apache.cassandra.tcm.RegistrationStatus;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.transformations.AlterRangeExclusions;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
@@ -174,6 +180,7 @@ public class ClusterMetadataTestHelper
                                    InProgressSequences.EMPTY,
                                    ConsensusMigrationState.EMPTY,
                                    MutationTrackingMigrationState.EMPTY,
+                                   RangeExclusions.EMPTY,
                                    ImmutableMap.of(),
                                    AccordStaleReplicas.EMPTY);
     }
@@ -1213,6 +1220,36 @@ public class ClusterMetadataTestHelper
         MessagingService.instance().inboundSink.add((Message<?> message) -> false);
 
         return future;
+    }
+
+    public static void exclude(NodeId nodeId, String keyspace, Range<Token>... ranges)
+    {
+        ClusterMetadataService.instance().commit(AlterRangeExclusions.add(nodeId, keyspace, Arrays.asList(ranges)));
+    }
+
+    public static void clearExclusions(NodeId nodeId, String keyspace, Range<Token>... ranges)
+    {
+        ClusterMetadataService.instance().commit(AlterRangeExclusions.clear(nodeId, keyspace, Arrays.asList(ranges)));
+    }
+
+    public static Range<Token> coveringRange(TableMetadata metadata, int key)
+    {
+        Token min = metadata.partitioner.getMinimumToken();
+        Token token = metadata.partitioner.decorateKey(ByteBufferUtil.bytes(key)).getToken();
+        return new Range<>(min, token);
+    }
+
+    public static Range<Token> notCoveringRange(TableMetadata metadata, int key)
+    {
+        Token min = metadata.partitioner.getMinimumToken();
+        Token token = metadata.partitioner.decorateKey(ByteBufferUtil.bytes(key)).getToken();
+        return new Range<>(token, min);
+    }
+
+    public static Range<Token> fullRing(TableMetadata metadata)
+    {
+        Token min = metadata.partitioner.getMinimumToken();
+        return new Range<>(min, min);
     }
 
     public static class MessageDelivery

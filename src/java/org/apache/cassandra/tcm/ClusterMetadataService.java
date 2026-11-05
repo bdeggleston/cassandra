@@ -52,6 +52,7 @@ import org.apache.cassandra.metrics.TCMMetrics;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageDelivery;
+import org.apache.cassandra.replication.RangeExclusions;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.ReplicationParams;
@@ -315,6 +316,7 @@ public class ClusterMetadataService
                                    InProgressSequences.EMPTY,
                                    ConsensusMigrationState.EMPTY,
                                    MutationTrackingMigrationState.EMPTY,
+                                   RangeExclusions.EMPTY,
                                    Collections.emptyMap(),
                                    AccordStaleReplicas.EMPTY);
 
