@@ -292,4 +292,52 @@ public class MutationTrackingMigrationStateTest
             new Range<>(t2, t3)
         );
     }
+
+    @Test
+    public void testSerializationAcrossTcmAndMtVersions() throws IOException
+    {
+        Epoch epoch = Epoch.create(42);
+        MutationTrackingMigrationState state = MutationTrackingMigrationState.EMPTY
+            .withKeyspaceMigrating("test_ks", Collections.singletonList(testTableId), epoch);
+
+        org.apache.cassandra.replication.Version original = org.apache.cassandra.replication.Version.getClusterSafeVersion();
+        try
+        {
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                MutationTrackingMigrationState.serializer.serialize(state, out, org.apache.cassandra.tcm.serialization.Version.V8);
+                assertEquals(MutationTrackingMigrationState.serializer.serializedSize(state, org.apache.cassandra.tcm.serialization.Version.V8),
+                             out.getLength());
+
+                try (DataInputBuffer in = new DataInputBuffer(out.buffer(), false))
+                {
+                    MutationTrackingMigrationState deserialized =
+                        MutationTrackingMigrationState.serializer.deserialize(in, org.apache.cassandra.tcm.serialization.Version.V8);
+                    assertEquals(state, deserialized);
+                }
+            }
+
+            for (org.apache.cassandra.replication.Version mtVersion : org.apache.cassandra.replication.Version.values())
+            {
+                org.apache.cassandra.replication.Version.setClusterSafeVersion(mtVersion);
+                try (DataOutputBuffer out = new DataOutputBuffer())
+                {
+                    MutationTrackingMigrationState.serializer.serialize(state, out, org.apache.cassandra.tcm.serialization.Version.V9);
+                    assertEquals(MutationTrackingMigrationState.serializer.serializedSize(state, org.apache.cassandra.tcm.serialization.Version.V9),
+                                 out.getLength());
+
+                    try (DataInputBuffer in = new DataInputBuffer(out.buffer(), false))
+                    {
+                        MutationTrackingMigrationState deserialized =
+                            MutationTrackingMigrationState.serializer.deserialize(in, org.apache.cassandra.tcm.serialization.Version.V9);
+                        assertEquals(state, deserialized);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            org.apache.cassandra.replication.Version.setClusterSafeVersion(original);
+        }
+    }
 }

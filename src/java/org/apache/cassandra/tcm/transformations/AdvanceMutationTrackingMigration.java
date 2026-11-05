@@ -28,6 +28,8 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.replication.Version;
+import org.apache.cassandra.replication.VersionedAsymmetricSerializer;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.replication.migration.KeyspaceMigrationInfo;
 import org.apache.cassandra.service.replication.migration.MutationTrackingMigrationState;
@@ -35,12 +37,12 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
 import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
-import org.apache.cassandra.tcm.serialization.Version;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.cassandra.exceptions.ExceptionCode.INVALID;
 import static org.apache.cassandra.tcm.ClusterMetadata.Transformer;
+import static org.apache.cassandra.tcm.serialization.MutationTrackingMetadataSerializer.tcmMtEmbedded;
 import static org.apache.cassandra.utils.CollectionSerializers.deserializeList;
 import static org.apache.cassandra.utils.CollectionSerializers.serializeCollection;
 import static org.apache.cassandra.utils.CollectionSerializers.serializedCollectionSize;
@@ -54,7 +56,7 @@ import static org.apache.cassandra.utils.CollectionSerializers.serializedCollect
  */
 public class AdvanceMutationTrackingMigration implements Transformation
 {
-    public static final Serializer serializer = new Serializer();
+    public static final AsymmetricMetadataSerializer<Transformation, AdvanceMutationTrackingMigration> serializer = tcmMtEmbedded(new Serializer());
 
     @Nonnull
     public final String keyspace;
@@ -119,7 +121,7 @@ public class AdvanceMutationTrackingMigration implements Transformation
                '}';
     }
 
-    public static class Serializer implements AsymmetricMetadataSerializer<Transformation, AdvanceMutationTrackingMigration>
+    public static class Serializer implements VersionedAsymmetricSerializer<Transformation, AdvanceMutationTrackingMigration>
     {
         @Override
         public void serialize(Transformation t, DataOutputPlus out, Version version) throws IOException
@@ -127,7 +129,7 @@ public class AdvanceMutationTrackingMigration implements Transformation
             AdvanceMutationTrackingMigration v = (AdvanceMutationTrackingMigration) t;
             out.writeUTF(v.keyspace);
             v.tableId.serializeCompact(out);
-            serializeCollection(v.repairedRanges, out, version, Range.serializer);
+            serializeCollection(v.repairedRanges, out, version.tcmVersion(), Range.serializer);
         }
 
         @Override
@@ -135,7 +137,7 @@ public class AdvanceMutationTrackingMigration implements Transformation
         {
             String keyspace = in.readUTF();
             TableId tableId = TableId.deserializeCompact(in);
-            Collection<Range<Token>> repairedRanges = deserializeList(in, version, Range.serializer);
+            Collection<Range<Token>> repairedRanges = deserializeList(in, version.tcmVersion(), Range.serializer);
             return new AdvanceMutationTrackingMigration(keyspace, tableId, repairedRanges);
         }
 
@@ -145,7 +147,7 @@ public class AdvanceMutationTrackingMigration implements Transformation
             AdvanceMutationTrackingMigration v = (AdvanceMutationTrackingMigration) t;
             return TypeSizes.sizeof(v.keyspace)
                    + v.tableId.serializedCompactSize()
-                   + serializedCollectionSize(v.repairedRanges, version, Range.serializer);
+                   + serializedCollectionSize(v.repairedRanges, version.tcmVersion(), Range.serializer);
         }
     }
 }

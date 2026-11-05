@@ -38,6 +38,8 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.replication.Version;
+import org.apache.cassandra.replication.VersionedSerializer;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.TableId;
@@ -45,10 +47,10 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataValue;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
-import org.apache.cassandra.tcm.serialization.Version;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
+import static org.apache.cassandra.tcm.serialization.MutationTrackingMetadataSerializer.tcmMtEmbedded;
 import static org.apache.cassandra.utils.CollectionSerializers.deserializeMap;
 import static org.apache.cassandra.utils.CollectionSerializers.serializeMap;
 import static org.apache.cassandra.utils.CollectionSerializers.serializedMapSize;
@@ -331,46 +333,48 @@ public class MutationTrackingMigrationState implements MetadataValue<MutationTra
     private static final MetadataSerializer<String> stringSerializer = new MetadataSerializer<>()
     {
         @Override
-        public void serialize(String t, DataOutputPlus out, Version version) throws IOException
+        public void serialize(String t, DataOutputPlus out, org.apache.cassandra.tcm.serialization.Version version) throws IOException
         {
             out.writeUTF(t);
         }
 
         @Override
-        public String deserialize(DataInputPlus in, Version version) throws IOException
+        public String deserialize(DataInputPlus in, org.apache.cassandra.tcm.serialization.Version version) throws IOException
         {
             return in.readUTF();
         }
 
         @Override
-        public long serializedSize(String t, Version version)
+        public long serializedSize(String t, org.apache.cassandra.tcm.serialization.Version version)
         {
             return TypeSizes.sizeof(t);
         }
     };
 
-    public static final MetadataSerializer<MutationTrackingMigrationState> serializer = new MetadataSerializer<>()
+    public static final MetadataSerializer<MutationTrackingMigrationState> serializer = tcmMtEmbedded(new Serializer());
+
+    public static class Serializer implements VersionedSerializer<MutationTrackingMigrationState>
     {
         @Override
         public void serialize(MutationTrackingMigrationState t, DataOutputPlus out, Version version) throws IOException
         {
-            Epoch.serializer.serialize(t.lastModified, out, version);
-            serializeMap(t.keyspaceInfo, out, version, stringSerializer, KeyspaceMigrationInfo.serializer);
+            Epoch.serializer.serialize(t.lastModified, out, version.tcmVersion());
+            serializeMap(t.keyspaceInfo, out, version.tcmVersion(), stringSerializer, KeyspaceMigrationInfo.serializer);
         }
 
         @Override
         public MutationTrackingMigrationState deserialize(DataInputPlus in, Version version) throws IOException
         {
-            Epoch lastModified = Epoch.serializer.deserialize(in, version);
-            Map<String, KeyspaceMigrationInfo> keyspaceInfo = deserializeMap(in, version, stringSerializer, KeyspaceMigrationInfo.serializer, Maps::newHashMapWithExpectedSize);
+            Epoch lastModified = Epoch.serializer.deserialize(in, version.tcmVersion());
+            Map<String, KeyspaceMigrationInfo> keyspaceInfo = deserializeMap(in, version.tcmVersion(), stringSerializer, KeyspaceMigrationInfo.serializer, Maps::newHashMapWithExpectedSize);
             return new MutationTrackingMigrationState(lastModified, keyspaceInfo);
         }
 
         @Override
         public long serializedSize(MutationTrackingMigrationState t, Version version)
         {
-            return Epoch.serializer.serializedSize(t.lastModified, version)
-                   + serializedMapSize(t.keyspaceInfo, version, stringSerializer, KeyspaceMigrationInfo.serializer);
+            return Epoch.serializer.serializedSize(t.lastModified, version.tcmVersion())
+                   + serializedMapSize(t.keyspaceInfo, version.tcmVersion(), stringSerializer, KeyspaceMigrationInfo.serializer);
         }
-    };
+    }
 }

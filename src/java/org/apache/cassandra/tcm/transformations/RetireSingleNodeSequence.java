@@ -23,16 +23,19 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.exceptions.ExceptionCode;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.replication.Version;
+import org.apache.cassandra.replication.VersionedAsymmetricSerializer;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.sequences.LockedRanges;
 import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
-import org.apache.cassandra.tcm.serialization.Version;
+
+import static org.apache.cassandra.tcm.serialization.MutationTrackingMetadataSerializer.tcmMtEmbedded;
 
 public class RetireSingleNodeSequence implements Transformation
 {
-    public static final Serializer serializer = new Serializer();
+    public static final AsymmetricMetadataSerializer<Transformation, RetireSingleNodeSequence> serializer = tcmMtEmbedded(new Serializer());
 
     private final NodeId nodeId;
     private final LockedRanges.Key lockKey;
@@ -97,21 +100,21 @@ public class RetireSingleNodeSequence implements Transformation
         return nodeId.hashCode() + 31 * lockKey.hashCode();
     }
 
-    public static final class Serializer implements AsymmetricMetadataSerializer<Transformation, RetireSingleNodeSequence>
+    public static final class Serializer implements VersionedAsymmetricSerializer<Transformation, RetireSingleNodeSequence>
     {
         @Override
         public void serialize(Transformation t, DataOutputPlus out, Version version) throws IOException
         {
             RetireSingleNodeSequence unlock = (RetireSingleNodeSequence) t;
-            NodeId.serializer.serialize(unlock.nodeId, out, version);
-            LockedRanges.Key.serializer.serialize(unlock.lockKey, out, version);
+            NodeId.serializer.serialize(unlock.nodeId, out, version.tcmVersion());
+            LockedRanges.Key.serializer.serialize(unlock.lockKey, out, version.tcmVersion());
         }
 
         @Override
         public RetireSingleNodeSequence deserialize(DataInputPlus in, Version version) throws IOException
         {
-            NodeId nodeId = NodeId.serializer.deserialize(in, version);
-            LockedRanges.Key lockKey = LockedRanges.Key.serializer.deserialize(in, version);
+            NodeId nodeId = NodeId.serializer.deserialize(in, version.tcmVersion());
+            LockedRanges.Key lockKey = LockedRanges.Key.serializer.deserialize(in, version.tcmVersion());
             return new RetireSingleNodeSequence(nodeId, lockKey);
         }
 
@@ -119,8 +122,8 @@ public class RetireSingleNodeSequence implements Transformation
         public long serializedSize(Transformation t, Version version)
         {
             RetireSingleNodeSequence unlock = (RetireSingleNodeSequence) t;
-            return NodeId.serializer.serializedSize(unlock.nodeId, version) +
-                   LockedRanges.Key.serializer.serializedSize(unlock.lockKey, version);
+            return NodeId.serializer.serializedSize(unlock.nodeId, version.tcmVersion()) +
+                   LockedRanges.Key.serializer.serializedSize(unlock.lockKey, version.tcmVersion());
         }
     }
 }

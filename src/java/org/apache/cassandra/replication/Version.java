@@ -48,8 +48,8 @@ import org.apache.cassandra.net.MessagingService;
  */
 public enum Version
 {
-    V1(1, MessagingService.VERSION_61),
-    V2(2, MessagingService.VERSION_61);
+    V1(1, MessagingService.VERSION_61, org.apache.cassandra.tcm.serialization.Version.V9),
+    V2(2, MessagingService.VERSION_61, org.apache.cassandra.tcm.serialization.Version.V10);
 
     static final Version CURRENT = V2;
 
@@ -73,6 +73,7 @@ public enum Version
 
             Preconditions.checkState(version.version > prev.version);
             Preconditions.checkState(version.messagingVersion >= prev.messagingVersion);
+            Preconditions.checkState(version.tcmVersion.isAtLeast(prev.tcmVersion));
         }
     }
 
@@ -102,11 +103,13 @@ public enum Version
 
     private final int version;
     private final int messagingVersion;
+    private final org.apache.cassandra.tcm.serialization.Version tcmVersion;
 
-    Version(int version, int messagingVersion)
+    Version(int version, int messagingVersion, org.apache.cassandra.tcm.serialization.Version tcmVersion)
     {
         this.version = version;
         this.messagingVersion = messagingVersion;
+        this.tcmVersion = tcmVersion;
     }
 
     public int version()
@@ -117,6 +120,11 @@ public enum Version
     public int messagingVersion()
     {
         return messagingVersion;
+    }
+
+    public org.apache.cassandra.tcm.serialization.Version tcmVersion()
+    {
+        return tcmVersion;
     }
 
     public boolean isAtLeast(Version other)

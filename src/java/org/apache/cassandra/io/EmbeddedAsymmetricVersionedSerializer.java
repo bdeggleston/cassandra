@@ -21,6 +21,10 @@ import java.io.IOException;
 
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.replication.Version;
+import org.apache.cassandra.tcm.serialization.AsymmetricMetadataSerializer;
+import org.apache.cassandra.tcm.serialization.MetadataSerializer;
+import org.apache.cassandra.tcm.serialization.MutationTrackingMetadataSerializer;
 
 public class EmbeddedAsymmetricVersionedSerializer<In, Out, Version> implements IVersionedAsymmetricSerializer<In, Out>, AsymmetricUnversionedSerializer<In, Out>
 {
@@ -102,5 +106,15 @@ public class EmbeddedAsymmetricVersionedSerializer<In, Out, Version> implements 
     public static <A, B> IVersionedAsymmetricSerializer<A, B> mtEmbedded(AsymmetricUnversionedSerializer<A, B> delegate)
     {
         return mtEmbedded(AsymmetricVersionedSerializer.from(delegate));
+    }
+
+    public static <A, B> AsymmetricMetadataSerializer<A, B> tcmMtEmbedded(AsymmetricVersionedSerializer<A, B, org.apache.cassandra.replication.Version> delegate)
+    {
+        return MutationTrackingMetadataSerializer.tcmMtEmbedded(delegate);
+    }
+
+    public static <T> MetadataSerializer<T> tcmMtEmbedded(VersionedSerializer<T, org.apache.cassandra.replication.Version> delegate)
+    {
+        return MutationTrackingMetadataSerializer.tcmMtEmbedded(delegate);
     }
 }
