@@ -53,6 +53,18 @@ public class MutationTrackingStreamExclusionsTest extends TestBaseImpl
     private static final int RF = 3;
     private static final int ROWS = 100;
 
+    @org.junit.BeforeClass
+    public static void setupClusterSafeVersion()
+    {
+        org.apache.cassandra.config.CassandraRelevantProperties.MT_CLUSTER_SAFE_VERSION.setInt(org.apache.cassandra.replication.Version.V2.version());
+    }
+
+    @org.junit.AfterClass
+    public static void tearDownClusterSafeVersion()
+    {
+        org.apache.cassandra.config.CassandraRelevantProperties.MT_CLUSTER_SAFE_VERSION.reset();
+    }
+
     @Test
     public void bootstrapCannotCompleteWhileEveryStreamSourceIsExcluded() throws Throwable
     {
@@ -61,10 +73,14 @@ public class MutationTrackingStreamExclusionsTest extends TestBaseImpl
             excludeWholeRing(cluster, KEYSPACE, 1, 2, 3);
 
             IInvokableInstance joining = startWithoutJoining(cluster);
-            joining.nodetoolResult("join");
+            joining.nodetoolResult("join").asserts().failure();
 
             awaitLog(cluster, NODES + 1, "every participant is excluded for that range");
-            ClusterUtils.assertRingState(cluster.get(1), joining, "Joining");
+            assertThat(cluster.get(1).callOnInstance(() -> ClusterMetadata.current().directory.peerState(
+                ClusterMetadata.current().directory.peerId(
+                    org.apache.cassandra.locator.InetAddressAndPort.getByNameUnchecked("127.0.0.4"))).name()))
+                .describedAs("joining node must not complete join while every participant is excluded")
+                .isNotEqualTo("JOINED");
         }
     }
 
@@ -138,14 +154,16 @@ public class MutationTrackingStreamExclusionsTest extends TestBaseImpl
     }
 
     @Test
-    public void moveIsRefusedForTrackedKeyspaces() throws Throwable
+    public void moveIsRefusedWhileParticipantsAreExcluded() throws Throwable
     {
         try (Cluster cluster = startFullCluster())
         {
+            excludeWholeRing(cluster, KEYSPACE, 1, 2, 3, 4);
+
             cluster.get(2).nodetoolResult("move", "2305843009213693949")
                    .asserts()
-                   .failure()
-                   .errorContains("Cannot move a node with mutation tracking enabled");
+                   .failure();
+            awaitLog(cluster, 2, "every participant is excluded for that range");
         }
     }
 

@@ -320,6 +320,11 @@ public class BootstrapAndReplace extends MultiStepOperation<Epoch>
                     }
                     metadata = ClusterMetadataService.instance().commit(retireSequence());
                 }
+                catch (IllegalStateException e)
+                {
+                    logger.error("Can't retire replace sequence", e);
+                    return error(e);
+                }
                 catch (Throwable e)
                 {
                     JVMStabilityInspector.inspectThrowable(e);

@@ -217,6 +217,12 @@ public class UnbootstrapAndLeave extends MultiStepOperation<Epoch>
                     logger.error("Error while decommissioning node: {}", e.getCause().getMessage());
                     throw new RuntimeException("Error while decommissioning node: " + e.getCause().getMessage());
                 }
+                catch (IllegalStateException e)
+                {
+                    StorageService.instance.markDecommissionFailed();
+                    logger.error("Can't complete leave", e);
+                    return error(e);
+                }
                 catch (Throwable t)
                 {
                     logger.warn("Error committing midLeave", t);
@@ -247,6 +253,11 @@ public class UnbootstrapAndLeave extends MultiStepOperation<Epoch>
                                                                    streams.kind());
                     }
                     ClusterMetadataService.instance().commit(retireSequence());
+                }
+                catch (IllegalStateException e)
+                {
+                    logger.error("Can't retire leave sequence", e);
+                    return error(e);
                 }
                 catch (Throwable t)
                 {

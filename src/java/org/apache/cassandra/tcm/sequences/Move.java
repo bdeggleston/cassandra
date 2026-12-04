@@ -239,6 +239,11 @@ public class Move extends MultiStepOperation<Epoch>
 
                     ClusterMetadataService.instance().commit(startMove);
                 }
+                catch (IllegalStateException e)
+                {
+                    logger.error("Can't start move", e);
+                    return error(e);
+                }
                 catch (Throwable t)
                 {
                     JVMStabilityInspector.inspectThrowable(t);
@@ -324,6 +329,12 @@ public class Move extends MultiStepOperation<Epoch>
                 {
                     ClusterMetadataService.instance().commit(midMove);
                 }
+                catch (IllegalStateException e)
+                {
+                    StorageService.instance.markMoveFailed();
+                    logger.error("Can't complete move", e);
+                    return error(e);
+                }
                 catch (Throwable t)
                 {
                     JVMStabilityInspector.inspectThrowable(t);
@@ -351,6 +362,11 @@ public class Move extends MultiStepOperation<Epoch>
                     if (MutationTrackingService.isEnabled())
                         SealingCoordinator.sealShardsAtFinishMove(ClusterMetadata.current(), latestModification);
                     metadata = ClusterMetadataService.instance().commit(retireSequence());
+                }
+                catch (IllegalStateException e)
+                {
+                    logger.error("Can't retire move sequence", e);
+                    return error(e);
                 }
                 catch (Throwable t)
                 {

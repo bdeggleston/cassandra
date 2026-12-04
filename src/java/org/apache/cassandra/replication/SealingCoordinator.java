@@ -541,7 +541,7 @@ public final class SealingCoordinator
             SealTargets target = iter.next();
             if (target.endpoints.isEmpty())
             {
-                failed.put(target, new RuntimeException(
+                failed.put(target, new IllegalStateException(
                     format("Cannot seal range %s of keyspace %s: every participant is excluded for that range (%s), so no "
                            + "replica can define the sealed set",
                            target.shard.range, target.shard.keyspace, target.excluded.asSet())));
@@ -553,10 +553,15 @@ public final class SealingCoordinator
     private static RuntimeException getSealedException(Map<SealTargets, Throwable> failed)
     {
         StringBuilder sb = new StringBuilder("Failed to seal ").append(failed.size()).append(" shard(s):");
+        boolean allIllegalState = true;
         for (Map.Entry<SealTargets, Throwable> entry : failed.entrySet())
+        {
             sb.append("\n  ").append(entry.getKey().shard).append(" -> ").append(entry.getValue());
+            if (!(entry.getValue() instanceof IllegalStateException))
+                allIllegalState = false;
+        }
 
-        RuntimeException e = new RuntimeException(sb.toString());
+        RuntimeException e = allIllegalState ? new IllegalStateException(sb.toString()) : new RuntimeException(sb.toString());
         for (Throwable cause : failed.values())
             e.addSuppressed(cause);
         return e;
